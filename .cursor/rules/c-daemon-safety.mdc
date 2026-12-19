@@ -1,0 +1,14 @@
+---
+description: C daemon changes keep memory, HTTP, and Companion contracts safe
+alwaysApply: false
+globs: src/**/*.{c,h}
+---
+
+# C daemon safety
+
+- Keep `GET /api/version` `"version":"V1.1"` plus `semver`. Keep the Companion endpoints and `/data/voidshell/voidshell.pid`.
+- Use typed structs for library and path-cache entries. Do not restore recovered byte strides.
+- HTTP replies go through `send_all` / `send_http_response`. JSON strings go through `strbuf_append_json_escaped`.
+- Reject `..`, `/`, and NUL in upload and payload filenames. `/delete` stays inside known PKG scan directories.
+- Config reload resets list counts and clamps intervals, temperatures, and delays.
+- Do not use `pthread_cancel` on the web server thread. Restart by stopping the listener and joining.

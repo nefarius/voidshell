@@ -1,0 +1,12 @@
+---
+description: README and docs stay direct, technical, and specific to this fork
+alwaysApply: false
+globs: README.md,docs/**/*.md
+---
+
+# README style
+
+- Open with what the daemon is and which ports it uses.
+- State that this is the `nefarius/voidshell` fork, name the upstream, and send support to this repository.
+- Document the container build, install steps, API ports 7007 and 9200, and the MIT license.
+- Keep Sony trademark and homebrew disclaimers. Do not promise support.
