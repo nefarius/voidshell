@@ -1629,21 +1629,34 @@ void *thread_pkg_server(void *arg)
             size_t full_len = 0;
             /* Re-read is unnecessary if headers already include the body; copy what we have
              * and keep receiving until Content-Length is satisfied. */
-            http_parse_headers(buf, n, &req);
+            if (http_parse_headers(buf, n, &req) != 0) {
+                send_cors_response(client_fd, "400 Bad Request", "text/plain", "");
+                free(buf);
+                close(client_fd);
+                continue;
+            }
             if (req.content_length > 0) {
                 size_t have = n - (size_t)(req.body - buf);
                 while (have < (size_t)req.content_length) {
                     ssize_t got;
+                    char *grown;
                     if (n + 1 >= 65536) break;
-                    buf = realloc(buf, n + 4096);
-                    if (!buf) break;
+                    grown = realloc(buf, n + 4096);
+                    if (!grown) break;
+                    buf = grown;
                     got = recv(client_fd, buf + n, 4095, 0);
                     if (got <= 0) break;
                     n += (size_t)got;
                     buf[n] = '\0';
                     have += (size_t)got;
                 }
-                http_parse_headers(buf, n, &req);
+                if (http_parse_headers(buf, n, &req) != 0 ||
+                    req.body_len < (size_t)req.content_length) {
+                    send_cors_response(client_fd, "400 Bad Request", "text/plain", "");
+                    free(buf);
+                    close(client_fd);
+                    continue;
+                }
             }
             (void)full;
             (void)full_len;
