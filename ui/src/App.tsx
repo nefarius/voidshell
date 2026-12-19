@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'preact/hooks';
+import { useState, useEffect, useRef } from 'preact/hooks';
 import { Ghost, WifiOff, Info } from 'lucide-preact';
 import { api, APP_VERSION, PKG_HOST, type Stats, type Game } from './api';
 import { Navigation } from './components/Navigation';
@@ -27,36 +27,61 @@ export const App = () => {
   const [online, setOnline] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [uploadStats, setUploadStats] = useState<UploadStats>({ progress: 0, speed: '0 KB/s', currentFile: '' });
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(null), 3000); };
+  const showToast = (msg: string) => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    setToast(msg);
+    toastTimer.current = setTimeout(() => setToast(null), 3000);
+  };
   const fetchLibrary = () => api.library().then(setLibrary).catch(() => setLibrary([]));
 
   useEffect(() => {
+    let stopped = false;
     let controller = new AbortController();
     const fetchStats = async () => {
-      try { const data = await api.stats(controller.signal); setStats(data); setOnline(true); }
-      catch (e: unknown) { if ((e as Error).name !== 'AbortError') setOnline(false); }
+      controller.abort();
+      controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2500);
+      try {
+        const data = await api.stats(controller.signal);
+        if (!stopped) { setStats(data); setOnline(true); }
+      } catch (e: unknown) {
+        if (!stopped && (e as Error).name !== 'AbortError') setOnline(false);
+      } finally {
+        clearTimeout(timeout);
+      }
     };
     fetchStats();
     const interval = setInterval(fetchStats, 3000);
     fetchLibrary();
-    return () => { clearInterval(interval); controller.abort(); };
+    return () => { stopped = true; clearInterval(interval); controller.abort(); };
   }, []);
 
-  const launch = (id: string) => { api.launch(id); showToast(`Launching ${id}...`); };
+  const launch = (id: string) => {
+    api.launch(id).then(() => showToast(`Launching ${id}...`)).catch(() => showToast(`Launch failed: ${id}`));
+  };
   const handleAction = (action: string) => {
     haptic();
-    if (action === 'rescan') { api.rescan(); showToast('Rescanning Library...'); setTimeout(fetchLibrary, 3000); }
-    if (action === 'repair') { api.repair(); showToast('Repairing Icons...'); }
-    if (action === 'pause')  { api.pause();  showToast('Scanner Toggled'); }
+    if (action === 'rescan') {
+      api.rescan().then(() => { showToast('Rescanning Library...'); setTimeout(fetchLibrary, 3000); })
+        .catch(() => showToast('Rescan failed'));
+    }
+    if (action === 'repair') {
+      api.repair().then(() => showToast('Repairing Icons...')).catch(() => showToast('Repair failed'));
+    }
+    if (action === 'pause') {
+      api.pause().then(() => showToast('Scanner Toggled')).catch(() => showToast('Pause failed'));
+    }
   };
 
   const processUpload = async (files: File[]) => {
     if (!files.length) return;
     setUploading(true);
-    let lastLoaded = 0, lastTime = Date.now();
+    let failed = 0;
     for (const file of files) {
-      setUploadStats(prev => ({ ...prev, currentFile: file.name, progress: 0, speed: '0 MB/s' }));
+      let lastLoaded = 0, lastTime = Date.now();
+      setUploadStats({ currentFile: file.name, progress: 0, speed: '0 MB/s' });
       try {
         await new Promise<void>((resolve, reject) => {
           const xhr = new XMLHttpRequest();
@@ -76,10 +101,15 @@ export const App = () => {
           xhr.onerror = reject;
           xhr.send(file);
         });
-      } catch (e) { showToast(`Failed: ${file.name}`); }
+      } catch (e) {
+        failed++;
+        showToast(`Failed: ${file.name}`);
+      }
     }
     setUploading(false);
-    showToast('Upload Complete');
+    if (failed === 0) showToast('Upload Complete');
+    else if (failed < files.length) showToast(`Uploaded ${files.length - failed} of ${files.length} files`);
+    else showToast('Upload Failed');
     fetchLibrary();
   };
 

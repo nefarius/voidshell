@@ -1,5 +1,8 @@
+# Host unit tests (`make test`) do not need the Prospero toolchain.
+ifeq ($(filter test,$(MAKECMDGOALS)),)
 PS5_PAYLOAD_SDK ?= /opt/ps5-payload-sdk
 include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
+endif
 
 SRCDIR   := src
 BUILDDIR := build
@@ -93,6 +96,10 @@ all-deploy: all www
 # does not destroy a just-built dashboard (CI packages www/ after the ELF step).
 clean:
 	rm -rf $(BUILDDIR)
+
+# Host unit tests (ASan + UBSan). Does not need the Prospero SDK.
+test:
+	$(MAKE) -C tests/c test
 
 clean-www:
 	rm -rf www

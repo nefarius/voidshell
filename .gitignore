@@ -2,6 +2,7 @@
 build/
 dist/
 www/
+tests/c/build/
 
 # IDE / editor
 .idea/

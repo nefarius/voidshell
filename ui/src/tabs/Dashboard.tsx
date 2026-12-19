@@ -22,6 +22,10 @@ const Hero = ({ activeGame, library, onLaunch }: { activeGame: string; library: 
   const isGameRunning = activeGame && activeGame !== 'MENU' && activeGame !== '';
 
   useEffect(() => {
+    if (slideIndex >= validGames.length) setSlideIndex(0);
+  }, [slideIndex, validGames.length]);
+
+  useEffect(() => {
     if (isGameRunning || validGames.length === 0) return;
     const interval = setInterval(() => setSlideIndex(p => (p + 1) % validGames.length), 8000);
     return () => clearInterval(interval);
@@ -69,6 +73,7 @@ const Hero = ({ activeGame, library, onLaunch }: { activeGame: string; library: 
           </div>
         </div>
         <img src={`${API_BASE}/assets/icon?id=${gameData.id}`}
+          onError={e => { (e.target as HTMLImageElement).src = PLACEHOLDER_IMG; }}
           className="w-20 h-20 md:w-28 md:h-28 rounded-2xl shadow-2xl border border-white/20 order-1 md:order-2 md:rotate-3 md:group-hover:rotate-0 transition-transform duration-500 self-end md:self-auto bg-gray-200 dark:bg-void-800" />
       </div>
     </div>
@@ -175,10 +180,12 @@ const LibraryGrid = ({ games, onLaunch, showToast }: { games: Game[] | null; onL
   const displayedGames = filteredGames.slice(0, limit);
 
   useEffect(() => {
+    const node = loadMoreRef.current;
+    if (!node) return;
     const observer = new IntersectionObserver(entries => { if (entries[0].isIntersecting) setLimit(l => l + 24); }, { threshold: 0.5 });
-    if (loadMoreRef.current) observer.observe(loadMoreRef.current);
+    observer.observe(node);
     return () => observer.disconnect();
-  }, [filteredGames]);
+  }, [filteredGames.length, limit]);
 
   if (!games) return (
     <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 md:gap-6">
@@ -193,7 +200,7 @@ const LibraryGrid = ({ games, onLaunch, showToast }: { games: Game[] | null; onL
         <div className="relative w-full md:w-96 group">
           <Search size={20} className="absolute left-3 top-2.5 text-gray-400 group-focus-within:text-neon-purple transition-colors" />
           <input type="text" placeholder="Search library..." value={search}
-            onChange={e => setSearch((e.target as HTMLInputElement).value)}
+            onInput={e => setSearch((e.target as HTMLInputElement).value)}
             className="w-full bg-white dark:bg-void-900 border border-gray-200 dark:border-white/10 rounded-xl pl-10 pr-4 py-2 text-sm focus:border-neon-purple focus:ring-1 focus:ring-neon-purple outline-none transition-all text-gray-900 dark:text-white" />
         </div>
         <div className="flex gap-2 w-full md:w-auto">

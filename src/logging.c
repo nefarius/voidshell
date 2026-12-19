@@ -21,7 +21,10 @@
 #include <pthread.h>
 #include <string.h>
 
-#define LOGS_DIR    "/data/voidshell/logs"
+#ifndef VOIDSHELL_LOGS_DIR
+#define VOIDSHELL_LOGS_DIR "/data/voidshell/logs"
+#endif
+#define LOGS_DIR    VOIDSHELL_LOGS_DIR
 #define DEBUG_LOG   LOGS_DIR "/debug.log"
 #define DEBUG_LOG_1 LOGS_DIR "/debug.log.1"
 #define STARTUP_LOG LOGS_DIR "/startup.log"

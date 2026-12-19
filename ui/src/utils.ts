@@ -2,8 +2,29 @@ export const haptic = (): void => {
   if (navigator.vibrate) navigator.vibrate(5);
 };
 
-export const parseINI = (text: string): Record<string, Record<string, string>> => {
-  const result: Record<string, Record<string, string>> = {};
+export type IniValue = string | string[];
+export type IniSection = Record<string, IniValue>;
+export type IniFile = Record<string, IniSection>;
+
+export const iniString = (section: IniSection | undefined, key: string, fallback = ''): string => {
+  const value = section?.[key];
+  if (Array.isArray(value)) return value[0] ?? fallback;
+  return value ?? fallback;
+};
+
+const appendIniValue = (section: IniSection, key: string, value: string): void => {
+  const existing = section[key];
+  if (existing === undefined) {
+    section[key] = value;
+  } else if (Array.isArray(existing)) {
+    existing.push(value);
+  } else {
+    section[key] = [existing, value];
+  }
+};
+
+export const parseINI = (text: string): IniFile => {
+  const result: IniFile = {};
   let section = 'root';
   if (!text) return result;
   text.split('\n').forEach(line => {
@@ -15,28 +36,30 @@ export const parseINI = (text: string): Record<string, Record<string, string>> =
     } else if (line.includes('=')) {
       const [key, ...rest] = line.split('=');
       const val = rest.join('=');
-      if (section === 'root') {
-        if (!result['root']) result['root'] = {};
-        result['root'][key.trim()] = val.trim();
-      } else {
-        result[section][key.trim()] = val.trim();
-      }
-    } else {
-      if (section !== 'root' && line) result[section][line] = '';
+      if (!result[section]) result[section] = {};
+      appendIniValue(result[section], key.trim(), val.trim());
+    } else if (section !== 'root' && line) {
+      if (!result[section]) result[section] = {};
+      result[section][line] = '';
     }
   });
   return result;
 };
 
-export const stringifyINI = (data: Record<string, Record<string, string>>): string => {
+const writeIniValue = (key: string, val: IniValue): string => {
+  if (Array.isArray(val))
+    return val.map(item => (item === '' ? `${key}\n` : `${key}=${item}\n`)).join('');
+  if (val === '' || val === null || val === undefined) return `${key}\n`;
+  return `${key}=${val}\n`;
+};
+
+export const stringifyINI = (data: IniFile): string => {
   let text = '# VoidShell Config\n\n';
   Object.keys(data).forEach(section => {
     if (section !== 'root') {
       text += `[${section}]\n`;
       Object.keys(data[section]).forEach(key => {
-        const val = data[section][key];
-        if (val === '' || val === null || val === undefined) text += `${key}\n`;
-        else text += `${key}=${val}\n`;
+        text += writeIniValue(key, data[section][key]);
       });
       text += '\n';
     }

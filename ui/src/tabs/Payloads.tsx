@@ -1,13 +1,13 @@
 import { useState, useEffect } from 'preact/hooks';
 import { Cpu, FileCode, Play } from 'lucide-preact';
 import { api, type Payload } from '../api';
-import { haptic, parseINI, stringifyINI } from '../utils';
+import { haptic, parseINI, stringifyINI, iniString, type IniFile } from '../utils';
 
 interface PayloadEntry extends Payload { enabled: boolean; delay: string; }
 
 export const Payloads = ({ showToast }: { showToast: (m: string) => void }) => {
   const [payloads, setPayloads] = useState<PayloadEntry[]>([]);
-  const [config, setConfig] = useState<Record<string, Record<string, string>>>({ AutoPayloads: {} });
+  const [config, setConfig] = useState<IniFile>({ AutoPayloads: {} });
 
   useEffect(() => {
     const loadData = async () => {
@@ -17,20 +17,27 @@ export const Payloads = ({ showToast }: { showToast: (m: string) => void }) => {
         if (!parsedConfig['AutoPayloads']) parsedConfig['AutoPayloads'] = {};
         setConfig(parsedConfig);
         const autoPayloads = parsedConfig['AutoPayloads'] || {};
-        setPayloads(files.map(f => ({ ...f, enabled: f.name in autoPayloads, delay: autoPayloads[f.name] || '0' })));
+        setPayloads(files.map(f => ({ ...f, enabled: f.name in autoPayloads, delay: iniString(autoPayloads, f.name, '0') })));
       } catch (e) {}
     };
     loadData();
   }, []);
 
-  const inject = (name: string) => { haptic(); api.sendPayload(name).then(() => showToast('Payload Injected')); };
+  const inject = (name: string) => {
+    haptic();
+    api.sendPayload(name)
+      .then(d => showToast(d.status === 'Success' ? 'Payload Injected' : 'Payload inject failed'))
+      .catch(() => showToast('Payload inject failed'));
+  };
   const toggleAuto = (index: number) => setPayloads(cur => { const n = [...cur]; n[index] = { ...n[index], enabled: !n[index].enabled }; return n; });
   const updateDelay = (index: number, val: string) => setPayloads(cur => { const n = [...cur]; n[index] = { ...n[index], delay: val }; return n; });
   const saveConfig = () => {
     haptic();
     const newAutoPayloads: Record<string, string> = {};
     payloads.forEach(p => { if (p.enabled) newAutoPayloads[p.name] = p.delay; });
-    api.saveIni(stringifyINI({ ...config, AutoPayloads: newAutoPayloads })).then(() => showToast('Auto-Run Config Saved'));
+    api.saveIni(stringifyINI({ ...config, AutoPayloads: newAutoPayloads }))
+      .then(() => showToast('Auto-Run Config Saved'))
+      .catch(() => showToast('Save Failed'));
   };
 
   return (

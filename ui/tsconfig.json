@@ -9,5 +9,6 @@
     "lib": ["ES2020", "DOM"],
     "skipLibCheck": true
   },
-  "include": ["src/**/*.tsx", "src/**/*.ts", "build.ts"]
+  "include": ["src/**/*.tsx", "src/**/*.ts"],
+  "exclude": ["src/**/*.test.ts"]
 }
