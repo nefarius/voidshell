@@ -184,9 +184,9 @@ char *strcasestr_local(const char *haystack, const char *needle)
 /* ============================================================
  * sanitize_filename  (addr 0x105e00)
  * ============================================================
- * Replaces any char that is not alphanumeric or in {'-', '.', '_', '/'}
- * with '_'.  Allowed set matches the bitmask: 0x4000000000003 at
- * offset from '-' (0x2d).
+ * Replaces any char that is not alphanumeric or in {'-', '.', '_'}
+ * with '_'. Path separators are replaced so a filename cannot escape
+ * the destination directory.
  */
 void sanitize_filename(char *filename)
 {
