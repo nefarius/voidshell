@@ -12,4 +12,7 @@ void  detect_local_ip(void);    /* auto-detect local IP via UDP connect trick   
 void *thread_stats_monitor(void *arg);
 void *thread_autorun_payloads(void *arg);
 
+/* Wake the main scan loop immediately (launch / rescan / shutdown). */
+void wake_main_loop(void);
+
 #endif /* MAIN_H */

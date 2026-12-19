@@ -36,6 +36,7 @@
  */
 
 #include "webserver.h"
+#include "http_util.h"
 #include "types.h"
 #include "logging.h"
 #include "utils.h"
@@ -44,6 +45,7 @@
 #include "sentinel.h"
 #include "config.h"
 #include "image_mount.h"
+#include "main.h"
 #include "ps5_sdk.h"
 
 #include <stdio.h>
@@ -66,6 +68,8 @@
 #include <stdbool.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdatomic.h>
+#include <strings.h>
 
 /* ============================================================
  * Global PKG server state
@@ -104,8 +108,10 @@ void pkg_log(const char *fmt, ...)
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
 
+    pthread_mutex_lock(&g_pkg_mutex);
     strncpy(g_pkg_status_log, msg, sizeof(g_pkg_status_log) - 1);
     g_pkg_status_log[sizeof(g_pkg_status_log) - 1] = '\0';
+    pthread_mutex_unlock(&g_pkg_mutex);
 
     fp = fopen("/user/data/void_install.log", "a");
     if (!fp) return;
@@ -117,6 +123,29 @@ void pkg_log(const char *fmt, ...)
     fclose(fp);
 }
 
+static pthread_mutex_t g_web_mutex = PTHREAD_MUTEX_INITIALIZER;
+static volatile int    g_web_stop = 0;
+static int             g_web_listen_fd = -1;
+static int             g_pkg_listen_fd = -1;
+
+void webserver_request_stop(void)
+{
+    int fd;
+
+    g_web_stop = 1;
+    pthread_mutex_lock(&g_web_mutex);
+    fd = g_web_listen_fd;
+    pthread_mutex_unlock(&g_web_mutex);
+    if (fd >= 0)
+        shutdown(fd, SHUT_RDWR);
+    pthread_mutex_lock(&g_web_mutex);
+    fd = g_pkg_listen_fd;
+    pthread_mutex_unlock(&g_web_mutex);
+    if (fd >= 0)
+        shutdown(fd, SHUT_RDWR);
+    wake_main_loop();
+}
+
 /* ============================================================
  * restart_webserver  (addr 0x1012d0)
  * ============================================================ */
@@ -126,19 +155,22 @@ void restart_webserver(void)
 
     log_debug("REST: Restarting webserver service...");
 
-    if (g_tid_webserver) {
-        pthread_cancel(g_tid_webserver);
-        pthread_join(g_tid_webserver, NULL);
-        sceKernelUsleep(500000);
-    }
+    pthread_mutex_lock(&g_web_mutex);
+    g_web_stop = 1;
+    if (g_web_listen_fd >= 0)
+        shutdown(g_web_listen_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&g_web_mutex);
 
+    if (g_tid_webserver)
+        pthread_join(g_tid_webserver, NULL);
+
+    g_web_stop = 0;
     rc = pthread_create(&g_tid_webserver, NULL, thread_web_server, NULL);
     if (rc != 0) {
         log_debug("REST: Webserver restart FAILED");
         return;
     }
 
-    pthread_detach(g_tid_webserver);
     log_debug("REST: Webserver is back online");
     notify_system("Webserver back online");
 }
@@ -151,23 +183,19 @@ void restart_webserver(void)
     "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n" \
     "Access-Control-Allow-Headers: Content-Type, Content-Length, X-File-Name\r\n"
 
-static const char *HTTP_RESPONSE_TEMPLATE =
-    "HTTP/1.1 %s\r\n"
-    CORS_HEADERS
-    "Content-Type: %s\r\n"
-    "Content-Length: %ld\r\n"
-    "Connection: close\r\n\r\n";
-
 void send_cors_response(int sock, const char *status, const char *content_type,
                         const char *body)
 {
-    char   header[1024];
-    long   body_len = (long)strlen(body);
-
-    snprintf(header, sizeof(header), HTTP_RESPONSE_TEMPLATE,
-             status, content_type, body_len);
-    send(sock, header, strlen(header), 0);
-    send(sock, body,   body_len,       0);
+    int code = 200;
+    if (status && status[0] == '4' && status[1] == '0' && status[2] == '0')
+        code = 400;
+    else if (status && strncmp(status, "404", 3) == 0)
+        code = 404;
+    else if (status && strncmp(status, "413", 3) == 0)
+        code = 413;
+    else if (status && status[0] == '5')
+        code = 500;
+    send_http_response(sock, code, content_type, body, (long)strlen(body), 1, 1);
 }
 
 /* ============================================================
@@ -189,8 +217,8 @@ void send_response(int sock, const char *content_type, const char *body,
              "Cache-Control: %s\r\n\r\n",
              content_type, body_len, cache_ctrl);
 
-    send(sock, header, strlen(header), 0);
-    send(sock, body,   body_len,       0);
+    send_all(sock, header, strlen(header));
+    send_all(sock, body, (size_t)body_len);
 }
 
 /* Builds the /api/processes array; names are reduced to printable ASCII with " and \ escaped. */
@@ -366,27 +394,22 @@ void serve_dashboard(int sock)
                  "Connection: close\r\n"
                  "Cache-Control: no-cache, no-store, must-revalidate\r\n\r\n",
                  strlen(RECOVERY_HTML));
-        send(sock, header,        strlen(header),        0);
-        send(sock, RECOVERY_HTML, strlen(RECOVERY_HTML), 0);
+        send_all(sock, header, strlen(header));
+        send_all(sock, RECOVERY_HTML, strlen(RECOVERY_HTML));
         return;
     }
 
-    fseek(fp, 0, SEEK_END); sz = ftell(fp); fseek(fp, 0, SEEK_SET);
-    buf = malloc(sz + 1);
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return; }
+    sz = ftell(fp);
+    if (sz < 0) { fclose(fp); return; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return; }
+    buf = malloc((size_t)sz + 1);
     if (!buf) { fclose(fp); return; }
-    fread(buf, 1, sz, fp);
+    if (fread(buf, 1, (size_t)sz, fp) != (size_t)sz) { free(buf); fclose(fp); return; }
     buf[sz] = '\0';
     fclose(fp);
 
-    snprintf(header, sizeof(header),
-             "HTTP/1.1 200 OK\r\n"
-             "Content-Type: text/html\r\n"
-             "Content-Length: %ld\r\n"
-             "Connection: close\r\n"
-             "Cache-Control: no-cache, no-store, must-revalidate\r\n\r\n",
-             sz);
-    send(sock, header, strlen(header), 0);
-    send(sock, buf,    sz,             0);
+    send_http_response(sock, 200, "text/html", buf, sz, 1, 0);
     free(buf);
 }
 
@@ -417,11 +440,14 @@ void serve_asset(int sock, const char *title_id, const char *asset_type)
 
     fp = fopen(path, "rb");
     if (!fp) {
-        send_response(sock, "text/plain", "404", 3, 0);
+        send_http_response(sock, 404, "text/plain", "Not Found", 9, 1, 0);
         return;
     }
 
-    fseek(fp, 0, SEEK_END); sz = ftell(fp); fseek(fp, 0, SEEK_SET);
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return; }
+    sz = ftell(fp);
+    if (sz < 0) { fclose(fp); return; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return; }
 
     snprintf(header, sizeof(header),
              "HTTP/1.1 200 OK\r\n"
@@ -430,10 +456,12 @@ void serve_asset(int sock, const char *title_id, const char *asset_type)
              "Connection: close\r\n"
              "Cache-Control: public, max-age=3600\r\n\r\n",
              sz);
-    send(sock, header, strlen(header), 0);
+    send_all(sock, header, strlen(header));
 
-    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0)
-        send(sock, buf, n, 0);
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        if (send_all(sock, buf, n) != 0)
+            break;
+    }
 
     fclose(fp);
 }
@@ -681,7 +709,7 @@ int send_payload(const char *filename)
 
     rc = connect(sock, (struct sockaddr *)&addr, sizeof(addr));
     if (rc >= 0)
-        send(sock, buf, sz, 0);
+        send_all(sock, buf, (size_t)sz);
 
     close(sock);
     free(buf);
@@ -695,16 +723,34 @@ int send_payload(const char *filename)
  * Receives the file incrementally, writes to /user/data/void_tmp/,
  * then spawns thread_installer_worker.
  */
+static int write_all_fd(int fd, const char *buf, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (n == 0)
+            return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
 void handle_pkg_upload_optimized(int sock, char *request, int request_len)
 {
     char  filename[256] = {0};
     char  tmp_path[512];
     long  content_length = -1;
     char *p;
-    char *name_start;
-    long  bytes_written;
+    long  bytes_written = 0;
     char *tmp_buf;
     int   fd;
+    http_request_t req;
+    char name_q[256];
 
     /* Handle OPTIONS preflight */
     if (strncmp(request, "OPTIONS", 7) == 0) {
@@ -713,32 +759,24 @@ void handle_pkg_upload_optimized(int sock, char *request, int request_len)
         return;
     }
 
-    /* Extract filename from multipart header "name=" field */
-    name_start = strstr(request, "name=");
-    if (name_start) {
-        char *end = strpbrk(name_start + 5, "&\r\n ");
-        if (end) {
-            int   len = (int)(end - (name_start + 5));
-            if (len > 255) len = 255;
-            strncpy(filename, name_start + 5, len);
-            filename[len] = '\0';
-
-            /* URL decode + -> space, % -> _ */
-            for (int i = 0; i < len; i++) {
-                if (filename[i] == '+') filename[i] = ' ';
-                else if (filename[i] == '%') filename[i] = '_';
-            }
-        }
+    if (http_parse_request_line(request, &req) == 0 &&
+        http_query_get(req.query, "name", name_q, sizeof(name_q)) == 0) {
+        http_url_decode(name_q);
+        strncpy(filename, name_q, sizeof(filename) - 1);
     }
 
-    /* Sanitize filename */
     sanitize_filename(filename);
+    if (!http_safe_filename(filename)) {
+        pkg_log("Error: Invalid upload filename");
+        send_cors_response(sock, "400 Bad Request", "text/plain", "Bad filename");
+        close(sock);
+        return;
+    }
 
-    /* Extract Content-Length */
     p = request;
     while (*p) {
-        if (strncasecmp(p, "Content-Length: ", 16) == 0) {
-            content_length = atol(p + 16);
+        if (strncasecmp(p, "Content-Length:", 15) == 0) {
+            content_length = atol(p + 15);
             break;
         }
         p++;
@@ -751,53 +789,81 @@ void handle_pkg_upload_optimized(int sock, char *request, int request_len)
         return;
     }
 
-    /* Build destination path */
     snprintf(tmp_path, sizeof(tmp_path), "%s/%s",
              "/user/data/void_tmp", filename);
 
-    double mb = (double)content_length / (1024.0 * 1024.0);
-    pkg_log("Receiving: %s (%.2f MB)...", filename, mb);
+    {
+        double mb = (double)content_length / (1024.0 * 1024.0);
+        pkg_log("Receiving: %s (%.2f MB)...", filename, mb);
+    }
 
-    /* Open destination file */
     fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0777);
     if (fd < 0) {
         pkg_log("Error: Cannot write to %s", tmp_path);
-        send_cors_response(sock, "500 Error", "text/plain", "Write Error");
+        send_cors_response(sock, "500 Internal Server Error", "text/plain", "Write Error");
         close(sock);
         return;
     }
 
-    /* Find the body separator (\r\n\r\n) */
-    char *body_start = strstr(request, "\r\n\r\n");
-    if (!body_start) {
-        close(fd);
-        close(sock);
-        return;
-    }
-    body_start += 4;
-
-    /* Write initial data (already in recv buffer) */
-    int initial_len = request_len - (int)(body_start - request);
-    if (initial_len > 0)
-        write(fd, body_start, initial_len);
-    bytes_written = initial_len;
-
-    /* Stream remaining data */
-    tmp_buf = malloc(0x2000000); /* 32 MB */
-    if (tmp_buf) {
-        while (bytes_written < content_length) {
-            unsigned int n = recv(sock, tmp_buf, 0x2000000, 0);
-            if ((int)n <= 0) break;
-            write(fd, tmp_buf, n);
-            bytes_written += n;
+    {
+        char *body_start = strstr(request, "\r\n\r\n");
+        if (!body_start) {
+            close(fd);
+            unlink(tmp_path);
+            close(sock);
+            return;
         }
-        free(tmp_buf);
+        body_start += 4;
+        {
+            int initial_len = request_len - (int)(body_start - request);
+            if (initial_len > 0) {
+                if (initial_len > content_length)
+                    initial_len = (int)content_length;
+                if (write_all_fd(fd, body_start, (size_t)initial_len) != 0) {
+                    close(fd);
+                    unlink(tmp_path);
+                    send_cors_response(sock, "500 Internal Server Error", "application/json",
+                                       "{\"status\":\"fail\"}");
+                    close(sock);
+                    return;
+                }
+                bytes_written = initial_len;
+            }
+        }
     }
+
+    tmp_buf = malloc(512 * 1024);
+    if (!tmp_buf) {
+        close(fd);
+        unlink(tmp_path);
+        send_cors_response(sock, "500 Internal Server Error", "application/json",
+                           "{\"status\":\"fail\"}");
+        close(sock);
+        return;
+    }
+    while (bytes_written < content_length) {
+        size_t want = (size_t)(content_length - bytes_written);
+        ssize_t n;
+        if (want > 512 * 1024)
+            want = 512 * 1024;
+        n = recv(sock, tmp_buf, want, 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        if (write_all_fd(fd, tmp_buf, (size_t)n) != 0) {
+            bytes_written = -1;
+            break;
+        }
+        bytes_written += n;
+    }
+    free(tmp_buf);
     close(fd);
 
     if (bytes_written < content_length) {
+        unlink(tmp_path);
         pkg_log("Error: Upload truncated");
-        send_cors_response(sock, "500 Error", "application/json",
+        send_cors_response(sock, "500 Internal Server Error", "application/json",
                            "{\"status\":\"fail\"}");
         close(sock);
         return;
@@ -808,12 +874,13 @@ void handle_pkg_upload_optimized(int sock, char *request, int request_len)
 
     send_cors_response(sock, "200 OK", "application/json", "{\"status\":\"ok\"}");
 
-    /* Spawn installer thread */
     {
         pthread_t  tid;
         char      *path_copy = strdup(tmp_path);
-        pthread_create(&tid, NULL, thread_installer_worker, path_copy);
-        pthread_detach(tid);
+        if (path_copy) {
+            pthread_create(&tid, NULL, thread_installer_worker, path_copy);
+            pthread_detach(tid);
+        }
     }
 
     close(sock);
@@ -840,12 +907,12 @@ void scan_pkgs_to_json(void)
     struct stat    st;
     char           path[1024];
     int            first = 1;
-    int            pos;
     int            i;
+    strbuf_t       sb;
 
-    pos = 0;
-    memcpy(g_pkg_list_json, "{\"files\":[", 10);
-    pos = 10;
+    pthread_mutex_lock(&g_pkg_mutex);
+    strbuf_init(&sb, g_pkg_list_json, sizeof(g_pkg_list_json));
+    strbuf_append(&sb, "{\"files\":[");
 
     for (i = 0; PKG_SCAN_PATHS[i] != NULL; i++) {
         dir = opendir(PKG_SCAN_PATHS[i]);
@@ -853,7 +920,6 @@ void scan_pkgs_to_json(void)
 
         while ((entry = readdir(dir)) != NULL) {
             char *ext;
-            int   n;
 
             if (entry->d_name[0] == '.') continue;
             ext = strrchr(entry->d_name, '.');
@@ -862,23 +928,20 @@ void scan_pkgs_to_json(void)
             snprintf(path, sizeof(path), "%s/%s", PKG_SCAN_PATHS[i], entry->d_name);
             if (stat(path, &st) != 0) continue;
 
-            if (!first && pos < (int)sizeof(g_pkg_list_json) - 200)
-                pos += snprintf(g_pkg_list_json + pos, sizeof(g_pkg_list_json) - pos, ",");
-
-            if (pos < (int)sizeof(g_pkg_list_json) - 200) {
-                double sz_mb = (double)st.st_size / (1024.0 * 1024.0);
-                n = snprintf(g_pkg_list_json + pos,
-                             sizeof(g_pkg_list_json) - pos,
-                             "{\"name\":\"%s\",\"path\":\"%s\",\"size\":\"%.2f MB\"}",
-                             entry->d_name, path, sz_mb);
-                pos += n;
-                first = 0;
-            }
+            if (!first)
+                strbuf_append(&sb, ",");
+            strbuf_append(&sb, "{\"name\":\"");
+            strbuf_append_json_escaped(&sb, entry->d_name);
+            strbuf_append(&sb, "\",\"path\":\"");
+            strbuf_append_json_escaped(&sb, path);
+            strbuf_appendf(&sb, "\",\"size\":\"%.2f MB\"}",
+                           (double)st.st_size / (1024.0 * 1024.0));
+            first = 0;
         }
         closedir(dir);
     }
 
-    /* Custom paths from config */
+    pthread_mutex_lock(&g_config_mutex);
     for (i = 0; i < g_custom_paths_count; i++) {
         dir = opendir(g_custom_paths[i]);
         if (!dir) continue;
@@ -892,22 +955,22 @@ void scan_pkgs_to_json(void)
             snprintf(path, sizeof(path), "%s/%s", g_custom_paths[i], entry->d_name);
             if (stat(path, &st) != 0) continue;
 
-            if (!first && pos < (int)sizeof(g_pkg_list_json) - 200)
-                pos += snprintf(g_pkg_list_json + pos, sizeof(g_pkg_list_json) - pos, ",");
-
-            if (pos < (int)sizeof(g_pkg_list_json) - 200) {
-                double sz_mb = (double)st.st_size / (1024.0 * 1024.0);
-                pos += snprintf(g_pkg_list_json + pos, sizeof(g_pkg_list_json) - pos,
-                                "{\"name\":\"%s\",\"path\":\"%s\",\"size\":\"%.2f MB\"}",
-                                entry->d_name, path, sz_mb);
-                first = 0;
-            }
+            if (!first)
+                strbuf_append(&sb, ",");
+            strbuf_append(&sb, "{\"name\":\"");
+            strbuf_append_json_escaped(&sb, entry->d_name);
+            strbuf_append(&sb, "\",\"path\":\"");
+            strbuf_append_json_escaped(&sb, path);
+            strbuf_appendf(&sb, "\",\"size\":\"%.2f MB\"}",
+                           (double)st.st_size / (1024.0 * 1024.0));
+            first = 0;
         }
         closedir(dir);
     }
+    pthread_mutex_unlock(&g_config_mutex);
 
-    if (pos < (int)sizeof(g_pkg_list_json) - 5)
-        snprintf(g_pkg_list_json + pos, sizeof(g_pkg_list_json) - pos, "]}");
+    strbuf_append(&sb, "]}");
+    pthread_mutex_unlock(&g_pkg_mutex);
 }
 
 /* ============================================================
@@ -915,485 +978,492 @@ void scan_pkgs_to_json(void)
  * ============================================================
  * Dispatch HTTP requests for the REST API server (port 7007).
  */
+static void reply_json(int sock, int status, const char *json)
+{
+    send_http_response(sock, status, "application/json", json, (long)strlen(json), 1, 0);
+}
+
+static void copy_body_trim(const http_request_t *req, char *out, size_t out_size)
+{
+    size_t n = 0;
+    if (!out_size)
+        return;
+    out[0] = '\0';
+    if (!req->body)
+        return;
+    while (n + 1 < out_size && n < req->body_len) {
+        char c = req->body[n];
+        if (c == '\0')
+            break;
+        out[n++] = c;
+    }
+    out[n] = '\0';
+    while (n > 0 && (out[n - 1] == '\r' || out[n - 1] == '\n' || out[n - 1] == ' ' || out[n - 1] == '\t'))
+        out[--n] = '\0';
+}
+
+static int pkg_delete_allowed(const char *path)
+{
+    int i;
+    if (http_path_is_pkg_in_scan_dir(path))
+        return 1;
+    pthread_mutex_lock(&g_config_mutex);
+    for (i = 0; i < g_custom_paths_count; i++) {
+        size_t dlen = strlen(g_custom_paths[i]);
+        if (dlen > 0 && strncmp(path, g_custom_paths[i], dlen) == 0 &&
+            (path[dlen] == '/' || (g_custom_paths[i][dlen - 1] == '/' && path[dlen] != '\0'))) {
+            const char *ext = strrchr(path, '.');
+            int ok = ext && strcasecmp(ext, ".pkg") == 0 && !strstr(path, "..");
+            pthread_mutex_unlock(&g_config_mutex);
+            return ok;
+        }
+    }
+    pthread_mutex_unlock(&g_config_mutex);
+    return 0;
+}
+
 void handle_client(int sock)
 {
-    char  *request;
-    unsigned int  bytes_recv;
-    char   title_id_buf[32];
+    char *request = NULL;
+    size_t bytes_recv = 0;
+    http_request_t req;
+    int rc;
+    char title_id_buf[32];
 
-    request = malloc(0x40000);
-    if (!request) { close(sock); return; }
+    http_configure_client(sock);
+    rc = http_read_request(sock, &request, &bytes_recv, HTTP_MAX_BODY);
+    if (rc != 0) {
+        send_http_response(sock, rc, "text/plain", http_status_text(rc),
+                           (long)strlen(http_status_text(rc)), 1, 0);
+        close(sock);
+        return;
+    }
+    if (http_parse_headers(request, bytes_recv, &req) != 0) {
+        send_http_response(sock, 400, "text/plain", "Bad Request", 11, 1, 0);
+        free(request);
+        close(sock);
+        return;
+    }
 
-    bytes_recv = recv(sock, request, 0x3ffff, 0);
-    if ((int)bytes_recv < 1) { free(request); close(sock); return; }
-    request[bytes_recv] = '\0';
-
-    /* ---- Static assets ---- */
-    if (strncmp(request, "GET / ",          6) == 0 ||
-        strncmp(request, "GET /index.html", 15) == 0) {
+    if (strcmp(req.method, "GET") == 0 &&
+        (strcmp(req.path, "/") == 0 || strcmp(req.path, "/index.html") == 0)) {
         serve_dashboard(sock);
         goto done;
     }
 
-    if (strncmp(request, "GET /assets/icon", 16) == 0) {
-        /* Extract title ID from query param: /assets/icon?id=PPSA01234 */
-        char *id_start = strstr(request, "?id=");
-        if (!id_start) goto done;
-        id_start += 4; /* skip "?id=" */
-        memset(title_id_buf, 0, sizeof(title_id_buf));
-        for (int i = 0; i < 30 && isalnum((unsigned char)id_start[i]); i++)
-            title_id_buf[i] = id_start[i];
-        serve_asset(sock, title_id_buf, "icon");
+    if (strcmp(req.method, "GET") == 0 &&
+        (strcmp(req.path, "/assets/icon") == 0 || strcmp(req.path, "/assets/pic") == 0)) {
+        if (http_query_get(req.query, "id", title_id_buf, sizeof(title_id_buf)) != 0 ||
+            !http_safe_title_id(title_id_buf)) {
+            send_http_response(sock, 400, "text/plain", "Bad Request", 11, 1, 0);
+            goto done;
+        }
+        serve_asset(sock, title_id_buf, strcmp(req.path, "/assets/pic") == 0 ? "pic" : "icon");
         goto done;
     }
 
-    if (strncmp(request, "GET /assets/pic", 15) == 0) {
-        /* Extract title ID from query param: /assets/pic?id=PPSA01234 */
-        char *id_start = strstr(request, "?id=");
-        if (!id_start) goto done;
-        id_start += 4; /* skip "?id=" */
-        memset(title_id_buf, 0, sizeof(title_id_buf));
-        for (int i = 0; i < 30 && isalnum((unsigned char)id_start[i]); i++)
-            title_id_buf[i] = id_start[i];
-        serve_asset(sock, title_id_buf, "pic");
-        goto done;
-    }
-
-    /* ---- API: stats ---- */
-    if (strncmp(request, "GET /api/stats", 14) == 0) {
-        char  json[1024];
-        char  uptime[64];
-        char  active_game[0x20];
-        char  running_app[0x20];
-        char  running_json[0x30];
-        int   running_rc;
-        char  state_str[8];
-        char  firmware[8];
+    if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/stats") == 0) {
+        char json[1024];
+        char uptime[64];
+        char active_game[0x20];
+        char running_app[0x20];
+        char running_json[0x40];
+        int running_rc;
+        char state_str[8];
+        char firmware[8];
         uint32_t fw;
-        int   cpu, soc;
-        const char *paused_str, *fan_str;
+        int cpu, soc;
+        strbuf_t sb;
 
         pthread_mutex_lock(&g_stats_mutex);
         cpu = g_temp_cpu;
         soc = g_temp_soc;
         strncpy(uptime, g_sys_uptime, sizeof(uptime) - 1);
+        uptime[sizeof(uptime) - 1] = '\0';
         pthread_mutex_unlock(&g_stats_mutex);
 
         pthread_mutex_lock(&g_sentinel_mutex);
         strncpy(active_game, g_s_current_id, sizeof(active_game) - 1);
-        memcpy(state_str, &g_s_current_state, 4); state_str[4] = '\0';
+        active_game[sizeof(active_game) - 1] = '\0';
+        memcpy(state_str, &g_s_current_state, 4);
+        state_str[4] = '\0';
         pthread_mutex_unlock(&g_sentinel_mutex);
 
-        /* The running big app, whatever has focus: "" when nothing runs, null when the lookup failed. */
         running_rc = get_running_app_title(running_app, sizeof(running_app));
         if (running_rc < 0)
             snprintf(running_json, sizeof(running_json), "null");
-        else
-            snprintf(running_json, sizeof(running_json), "\"%s\"", running_rc == 1 ? running_app : "");
+        else {
+            strbuf_t rj;
+            strbuf_init(&rj, running_json, sizeof(running_json));
+            strbuf_append(&rj, "\"");
+            strbuf_append_json_escaped(&rj, running_rc == 1 ? running_app : "");
+            strbuf_append(&rj, "\"");
+        }
 
-        /* System software version, BCD-packed: 0x13400000 -> "13.40". */
         fw = kernel_get_fw_version();
         snprintf(firmware, sizeof(firmware), "%02x.%02x",
                  (unsigned)((fw >> 24) & 0xFF), (unsigned)((fw >> 16) & 0xFF));
 
-        paused_str = g_paused    ? "true" : "false";
-        fan_str    = g_fan_enabled ? "true" : "false";
-
-        snprintf(json, sizeof(json),
-                 "{\"total\":%d,\"ps5\":%d,\"ps4\":%d,"
-                 "\"cpu\":%d,\"soc\":%d,\"sys_uptime\":\"%s\","
-                 "\"active_game\":\"%s\",\"running_app\":%s,\"state\":\"%s\","
-                 "\"paused\":%s,\"ip\":\"%s\","
-                 "\"fan_active\":%s,\"fan_target\":%d,"
-                 "\"session_count\":%d,"
-                 "\"version\":\"%s\",\"firmware\":\"%s\"}",
-                 g_stat_total, g_stat_ps5, g_stat_ps4,
-                 cpu, soc, uptime,
-                 active_game, running_json, state_str,
-                 paused_str, g_ip_address,
-                 fan_str, g_fan_target_temp,
-                 g_session_count,
-                 VOIDSHELL_VERSION, firmware);
-        send_response(sock, "application/json", json, strlen(json), 1);
+        strbuf_init(&sb, json, sizeof(json));
+        strbuf_appendf(&sb,
+                       "{\"total\":%d,\"ps5\":%d,\"ps4\":%d,\"cpu\":%d,\"soc\":%d,\"sys_uptime\":\"",
+                       g_stat_total, g_stat_ps5, g_stat_ps4, cpu, soc);
+        strbuf_append_json_escaped(&sb, uptime);
+        strbuf_append(&sb, "\",\"active_game\":\"");
+        strbuf_append_json_escaped(&sb, active_game);
+        strbuf_appendf(&sb, "\",\"running_app\":%s,\"state\":\"", running_json);
+        strbuf_append_json_escaped(&sb, state_str);
+        strbuf_appendf(&sb, "\",\"paused\":%s,\"ip\":\"", g_paused ? "true" : "false");
+        strbuf_append_json_escaped(&sb, g_ip_address);
+        strbuf_appendf(&sb,
+                       "\",\"fan_active\":%s,\"fan_target\":%d,\"session_count\":%d,\"version\":\"%s\",\"firmware\":\"%s\"}",
+                       g_fan_enabled ? "true" : "false", g_fan_target_temp, g_session_count,
+                       VOIDSHELL_VERSION, firmware);
+        send_http_response(sock, 200, "application/json", json, (long)sb.len, 1, 0);
         goto done;
     }
 
-    /* ---- API: library ---- */
-    if (strncmp(request, "GET /api/library", 16) == 0) {
+    if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/library") == 0) {
         char *json = malloc(0x20000);
-        int   pos  = 0;
-
-        if (!json) goto done;
-
-        pthread_mutex_lock(&g_lib_mutex);
-
-        pos += snprintf(json, 0x20000, "{\"games\":[");
-        for (int i = 0; i < g_lib_count && pos < 0x1F400; i++) {
-            const library_entry_t *slot = &g_library[i];
-            char esc_name[512];
-            const char *exists_str;
-
-            json_escape(esc_name, slot->titleName, sizeof(esc_name));
-            exists_str = slot->exists ? "true" : "false";
-
-            if (i > 0)
-                pos += snprintf(json + pos, 0x20000 - pos, ",");
-
-            pos += snprintf(json + pos, 0x20000 - pos,
-                            "{\"id\":\"%s\",\"name\":\"%s\",\"type\":\"%s\","
-                            "\"version\":\"%s\",\"region\":\"%s\",\"exists\":%s}",
-                            slot->titleId,
-                            esc_name,
-                            slot->type,
-                            slot->contentVersion,
-                            slot->regionCode,
-                            exists_str);
+        strbuf_t sb;
+        int i;
+        if (!json) {
+            send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+            goto done;
         }
-        pos += snprintf(json + pos, 0x20000 - pos, "]}");
-
+        strbuf_init(&sb, json, 0x20000);
+        pthread_mutex_lock(&g_lib_mutex);
+        strbuf_append(&sb, "{\"games\":[");
+        for (i = 0; i < g_lib_count; i++) {
+            const library_entry_t *slot = &g_library[i];
+            if (i > 0)
+                strbuf_append(&sb, ",");
+            strbuf_append(&sb, "{\"id\":\"");
+            strbuf_append_json_escaped(&sb, slot->titleId);
+            strbuf_append(&sb, "\",\"name\":\"");
+            strbuf_append_json_escaped(&sb, slot->titleName);
+            strbuf_append(&sb, "\",\"type\":\"");
+            strbuf_append_json_escaped(&sb, slot->type);
+            strbuf_append(&sb, "\",\"version\":\"");
+            strbuf_append_json_escaped(&sb, slot->contentVersion);
+            strbuf_append(&sb, "\",\"region\":\"");
+            strbuf_append_json_escaped(&sb, slot->regionCode);
+            strbuf_appendf(&sb, "\",\"exists\":%s}", slot->exists ? "true" : "false");
+        }
+        strbuf_append(&sb, "]}");
         pthread_mutex_unlock(&g_lib_mutex);
-
-        send_response(sock, "application/json", json, pos, 1);
+        send_http_response(sock, 200, "application/json", json, (long)sb.len, 1, 0);
         free(json);
         goto done;
     }
 
-    /* ---- API: payloads ---- */
-    if (strncmp(request, "GET /api/payloads", 17) == 0) {
+    if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/payloads") == 0) {
         char *json = malloc(0x8000);
-        DIR  *dir;
+        DIR *dir;
         struct dirent *entry;
-        int   pos = 0, first = 1;
-
-        if (!json) goto done;
-        pos = snprintf(json, 0x8000, "{\"files\":[");
-
+        int first = 1;
+        strbuf_t sb;
+        if (!json) {
+            send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+            goto done;
+        }
+        strbuf_init(&sb, json, 0x8000);
+        strbuf_append(&sb, "{\"files\":[");
         dir = opendir("/data/voidshell/payloads");
         if (dir) {
             while ((entry = readdir(dir)) != NULL) {
                 char *ext;
-                bool  enabled = false;
-                int   delay   = 0;
-
+                bool enabled = false;
+                int delay = 0;
+                int j;
                 if (entry->d_name[0] == '.') continue;
                 ext = strrchr(entry->d_name, '.');
                 if (!ext) continue;
                 if (strcasecmp(ext, ".elf") != 0 && strcasecmp(ext, ".bin") != 0)
                     continue;
-
-                /* Look up in autorun list */
-                for (int j = 0; j < g_autopayload_count; j++) {
+                pthread_mutex_lock(&g_config_mutex);
+                for (j = 0; j < g_autopayload_count; j++) {
                     if (strcmp(g_autopayloads[j].filename, entry->d_name) == 0) {
                         enabled = g_autopayloads[j].enabled;
-                        delay   = g_autopayloads[j].delayMs;
+                        delay = g_autopayloads[j].delayMs;
                         break;
                     }
                 }
-
-                if (!first) pos += snprintf(json+pos, 0x8000-pos, ",");
-                pos += snprintf(json+pos, 0x8000-pos,
-                                "{\"name\":\"%s\",\"enabled\":%s,\"delay\":%d}",
-                                entry->d_name, enabled?"true":"false", delay);
+                pthread_mutex_unlock(&g_config_mutex);
+                if (!first)
+                    strbuf_append(&sb, ",");
+                strbuf_append(&sb, "{\"name\":\"");
+                strbuf_append_json_escaped(&sb, entry->d_name);
+                strbuf_appendf(&sb, "\",\"enabled\":%s,\"delay\":%d}",
+                               enabled ? "true" : "false", delay);
                 first = 0;
             }
             closedir(dir);
         }
-        pos += snprintf(json+pos, 0x8000-pos, "]}");
-        send_response(sock, "application/json", json, pos, 1);
+        strbuf_append(&sb, "]}");
+        send_http_response(sock, 200, "application/json", json, (long)sb.len, 1, 0);
         free(json);
         goto done;
     }
 
-    /* ---- API: send_payload ---- */
-    if (strncmp(request, "POST /api/send_payload", 22) == 0) {
-        char *body = strstr(request, "\r\n\r\n");
-        if (!body) goto done;
-        body += 4;
-        /* Copy filename and trim trailing whitespace/newlines */
-        char payload_name[256] = {0};
-        int pn = 0;
-        while (pn < 255 && body[pn] && body[pn] != '\r' && body[pn] != '\n' && body[pn] != ' ') {
-            payload_name[pn] = body[pn];
-            pn++;
+    if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/send_payload") == 0) {
+        char payload_name[256];
+        bool ok;
+        copy_body_trim(&req, payload_name, sizeof(payload_name));
+        if (!http_safe_filename(payload_name)) {
+            reply_json(sock, 400, "{\"status\":\"Failed\"}");
+            goto done;
         }
-        bool ok = send_payload(payload_name);
-        const char *resp = ok ? "{\"status\":\"Success\"}" : "{\"status\":\"Failed\"}";
-        send_response(sock, "application/json", resp, strlen(resp), 1);
+        ok = send_payload(payload_name);
+        reply_json(sock, 200, ok ? "{\"status\":\"Success\"}" : "{\"status\":\"Failed\"}");
         goto done;
     }
 
-    /* ---- API: repair ---- */
-    if (strncmp(request, "POST /api/repair", 16) == 0) {
+    if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/repair") == 0) {
         trigger_repair();
-        send_response(sock, "application/json", "{\"status\":\"ok\"}", 15, 1);
+        reply_json(sock, 200, "{\"status\":\"ok\"}");
         goto done;
     }
 
-    /* ---- API: launch ---- */
-    if (strncmp(request, "POST /api/launch", 16) == 0) {
-        char *body = strstr(request, "\r\n\r\n");
-        if (!body) goto done;
-        strncpy(g_cmd_launch_id, body + 4, sizeof(g_cmd_launch_id) - 1);
-        send_response(sock, "application/json", "{\"status\":\"ok\"}", 15, 1);
+    if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/launch") == 0) {
+        char title[0x20];
+        copy_body_trim(&req, title, sizeof(title));
+        pthread_mutex_lock(&g_cmd_mutex);
+        strncpy(g_cmd_launch_id, title, sizeof(g_cmd_launch_id) - 1);
+        g_cmd_launch_id[sizeof(g_cmd_launch_id) - 1] = '\0';
+        pthread_mutex_unlock(&g_cmd_mutex);
+        wake_main_loop();
+        reply_json(sock, 200, "{\"status\":\"ok\"}");
         goto done;
     }
 
-    /* ---- API: rescan ---- */
-    if (strncmp(request, "POST /api/rescan", 16) == 0) {
+    if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/rescan") == 0) {
         g_cmd_rescan = 1;
-        send_response(sock, "application/json", "{\"status\":\"ok\"}", 15, 1);
+        wake_main_loop();
+        reply_json(sock, 200, "{\"status\":\"ok\"}");
         goto done;
     }
 
-    /* ---- API: pause ---- */
-    if (strncmp(request, "POST /api/pause", 15) == 0) {
+    if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/pause") == 0) {
         const char *msg;
         g_paused ^= 1;
         msg = g_paused ? "Scanner Paused" : "Scanner Resumed";
         notify_system("%s", msg);
-        send_response(sock, "application/json", "{\"status\":\"ok\"}", 15, 1);
+        reply_json(sock, 200, "{\"status\":\"ok\"}");
         goto done;
     }
 
-    /* ---- API: config raw ---- */
-    if (strncmp(request, "GET /api/config_raw", 19) == 0) {
+    if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/config_raw") == 0) {
         FILE *fp = fopen("/data/voidshell/config.ini", "r");
         if (fp) {
-            fseek(fp, 0, SEEK_END);
-            long sz = ftell(fp);
-            fseek(fp, 0, SEEK_SET);
-            char *buf = malloc(sz + 1);
+            long sz;
+            char *buf;
+            if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); goto done; }
+            sz = ftell(fp);
+            if (sz < 0) { fclose(fp); goto done; }
+            if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); goto done; }
+            buf = malloc((size_t)sz + 1);
             if (buf) {
-                fread(buf, 1, sz, fp);
-                buf[sz] = '\0';
-                send_response(sock, "text/plain", buf, sz, 1);
+                if (fread(buf, 1, (size_t)sz, fp) == (size_t)sz)
+                    send_http_response(sock, 200, "text/plain", buf, sz, 1, 0);
                 free(buf);
             }
             fclose(fp);
         } else {
-            send_response(sock, "text/plain", "", 0, 1);
+            send_http_response(sock, 200, "text/plain", "", 0, 1, 0);
         }
         goto done;
     }
 
-    /* ---- API: save_ini ---- */
-    if (strncmp(request, "POST /api/save_ini", 18) == 0) {
-        char *body = strstr(request, "\r\n\r\n");
-        if (body) {
-            body += 4;
-            FILE *fp;
-            pthread_mutex_lock(&g_config_mutex);
-            fp = fopen("/data/voidshell/config.ini", "w");
-            if (fp) {
-                fwrite(body, 1, strlen(body), fp);
-                fclose(fp);
-            }
-            pthread_mutex_unlock(&g_config_mutex);
-            if (fp)
-                load_config();
+    if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/save_ini") == 0) {
+        FILE *fp;
+        pthread_mutex_lock(&g_config_mutex);
+        fp = fopen("/data/voidshell/config.ini", "w");
+        if (fp) {
+            fwrite(req.body, 1, req.body_len, fp);
+            fclose(fp);
         }
-        send_response(sock, "application/json", "{\"status\":\"ok\"}", 15, 1);
+        pthread_mutex_unlock(&g_config_mutex);
+        if (fp)
+            load_config();
+        reply_json(sock, 200, "{\"status\":\"ok\"}");
         goto done;
     }
 
-    /* ---- API: logs ---- */
-    if (strncmp(request, "GET /api/logs/clear",  19) == 0 ||
-        strncmp(request, "POST /api/logs/clear", 20) == 0) {
+    if ((strcmp(req.method, "GET") == 0 || strcmp(req.method, "POST") == 0) &&
+        strcmp(req.path, "/api/logs/clear") == 0) {
         FILE *fp = fopen("/data/voidshell/logs/debug.log", "w");
         if (fp) fclose(fp);
-        send_response(sock, "application/json",
-                      "{\"status\":\"cleared\"}", 20, 1);
+        reply_json(sock, 200, "{\"status\":\"cleared\"}");
         goto done;
     }
 
-    if (strncmp(request, "GET /api/logs", 13) == 0) {
+    if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/logs") == 0) {
         FILE *fp = fopen("/data/voidshell/logs/debug.log", "r");
         if (fp) {
-            fseek(fp, 0, SEEK_END);
-            long sz = ftell(fp);
-            if (sz > 64000) sz = 64000;
-            fseek(fp, 0, SEEK_SET);
-            char *buf = malloc(sz + 1);
+            long sz, start_off = 0, to_read;
+            char *buf;
+            if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); goto done; }
+            sz = ftell(fp);
+            if (sz < 0) { fclose(fp); goto done; }
+            to_read = sz > 64000 ? 64000 : sz;
+            start_off = sz - to_read;
+            if (fseek(fp, start_off, SEEK_SET) != 0) { fclose(fp); goto done; }
+            buf = malloc((size_t)to_read + 1);
             if (buf) {
-                fread(buf, 1, sz, fp);
-                buf[sz] = '\0';
-                send_response(sock, "text/plain", buf, sz, 1);
+                size_t n = fread(buf, 1, (size_t)to_read, fp);
+                buf[n] = '\0';
+                send_http_response(sock, 200, "text/plain", buf, (long)n, 1, 0);
                 free(buf);
             }
             fclose(fp);
         } else {
-            send_response(sock, "text/plain", "No logs yet.", 12, 1);
+            send_http_response(sock, 200, "text/plain", "No logs yet.", 12, 1, 0);
         }
         goto done;
     }
 
-    /* ---- API: cache/save ---- */
-    if (strncmp(request, "POST /api/cache/save", 20) == 0) {
-        char   filename[256] = {0};
-        char   cache_path[512];
-        char  *body;
-        char  *name_p;
-
-        name_p = strstr(request, "name=");
-        if (name_p) {
-            for (int i = 0; i < 255; i++) {
-                char c = name_p[5 + i];
-                if (!isalnum((unsigned char)c) && c != '_' && c != '.') break;
-                filename[i] = c;
-            }
+    if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/cache/save") == 0) {
+        char filename[256] = {0};
+        char cache_path[512];
+        if (http_query_get(req.query, "name", filename, sizeof(filename)) == 0)
+            http_url_decode(filename);
+        if (!http_safe_filename(filename)) {
+            reply_json(sock, 400, "{\"status\":\"error\"}");
+            goto done;
         }
-
-        body = strstr(request, "\r\n\r\n");
-        if (body && filename[0]) {
-            mkdir("/data/voidshell/cache", 0777);
-            snprintf(cache_path, sizeof(cache_path),
-                     "/data/voidshell/cache/%s", filename);
+        mkdir("/data/voidshell/cache", 0777);
+        snprintf(cache_path, sizeof(cache_path), "/data/voidshell/cache/%s", filename);
+        {
             FILE *fp = fopen(cache_path, "wb");
             if (fp) {
-                size_t len = bytes_recv - (size_t)(body + 4 - request);
-                fwrite(body + 4, 1, len, fp);
+                fwrite(req.body, 1, req.body_len, fp);
                 fclose(fp);
             }
         }
-        send_response(sock, "application/json", "{\"status\":\"ok\"}", 15, 1);
+        reply_json(sock, 200, "{\"status\":\"ok\"}");
         goto done;
     }
 
-    /* ---- API: processes ---- */
-    if (strncmp(request, "GET /api/processes", 18) == 0) {
+    if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/processes") == 0) {
         struct proc_json pj = { malloc(0x10000), 0, 0x10000, 0 };
-
-        if (!pj.buf) goto done;
-        pj.pos = snprintf(pj.buf, pj.cap, "{\"processes\":[");
+        if (!pj.buf) {
+            send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+            goto done;
+        }
+        pj.pos = snprintf(pj.buf, (size_t)pj.cap, "{\"processes\":[");
         if (list_processes(proc_json_cb, &pj) < 0) {
             const char *err = "{\"status\":\"error\",\"error\":\"process list unavailable\"}";
-            send_response(sock, "application/json", err, strlen(err), 1);
+            reply_json(sock, 200, err);
             free(pj.buf);
             goto done;
         }
-        pj.pos += snprintf(pj.buf + pj.pos, pj.cap - pj.pos, "]}");
-        send_response(sock, "application/json", pj.buf, pj.pos, 1);
+        pj.pos += snprintf(pj.buf + pj.pos, (size_t)(pj.cap - pj.pos), "]}");
+        send_http_response(sock, 200, "application/json", pj.buf, pj.pos, 1, 0);
         free(pj.buf);
         goto done;
     }
 
-    /* ---- API: kill ---- */
-    if (strncmp(request, "POST /api/kill", 14) == 0) {
-        const char *body;
-        long        body_len = 0;
-        char        pid_text[16];
-        char       *end = NULL;
-        long        pid = 0;
-        char        json[96];
-        int         rc = EINVAL;
+    if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/kill") == 0) {
+        char pid_text[16];
+        char *end = NULL;
+        long pid = 0;
+        char json[96];
+        int krc = EINVAL;
+        const char *body_ok = NULL;
 
-        /* Finish reading the (bounded) headers and body first: the marker may arrive in a later segment. */
-        body = read_small_body(sock, request, &bytes_recv, 0x40000, &body_len);
-        if (!has_request_marker(request)) {
-            const char *denied = "{\"status\":\"error\",\"error\":\"forbidden\"}";
-            send_response(sock, "application/json", denied, strlen(denied), 1);
+        if (!http_header_equals(&req, "X-VoidShell-Request", "1")) {
+            reply_json(sock, 200, "{\"status\":\"error\",\"error\":\"forbidden\"}");
             goto done;
         }
 
-        if (body && body_len > 0 && body_len < (long)sizeof(pid_text)) {
-            memcpy(pid_text, body, (size_t)body_len);
-            pid_text[body_len] = '\0';
-            if (strlen(pid_text) != (size_t)body_len) {
-                /* An embedded NUL would end the number early while Content-Length says more. */
-                body = NULL;
+        if (req.body_len > 0 && req.body_len < sizeof(pid_text)) {
+            memcpy(pid_text, req.body, req.body_len);
+            pid_text[req.body_len] = '\0';
+            if (strlen(pid_text) == req.body_len) {
+                errno = 0;
+                pid = strtol(pid_text, &end, 10);
+                while (end && *end && isspace((unsigned char)*end)) end++;
+                if (errno == 0 && end != pid_text && *end == '\0' && pid > 1 && pid <= INT_MAX)
+                    body_ok = req.body;
             }
-            errno = 0;
-            pid = strtol(pid_text, &end, 10);
-            while (end && *end && isspace((unsigned char)*end)) end++;
-            if (errno != 0 || end == pid_text || *end != '\0' || pid <= 1 || pid > INT_MAX) {
-                body = NULL;
-            }
-        } else {
-            body = NULL;
         }
 
-        if (body) rc = kill_process((int)pid);
-        if (rc == 0) {
+        if (body_ok) krc = kill_process((int)pid);
+        if (krc == 0) {
             snprintf(json, sizeof(json), "{\"status\":\"ok\"}");
-        } else if (rc == EINVAL) {
+        } else if (krc == EINVAL) {
             snprintf(json, sizeof(json), "{\"status\":\"error\",\"error\":\"bad request\"}");
         } else {
             snprintf(json, sizeof(json), "{\"status\":\"error\",\"error\":\"%s\"}",
-                     rc == ESRCH ? "no such process" : rc == EPERM ? "refused" : "failed");
+                     krc == ESRCH ? "no such process" : krc == EPERM ? "refused" : "failed");
         }
-        send_response(sock, "application/json", json, strlen(json), 1);
+        reply_json(sock, 200, json);
         goto done;
     }
 
-    /* ---- API: version ---- */
-    if (strncmp(request, "GET /api/version", 16) == 0) {
+    if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/version") == 0) {
         char json[128];
         snprintf(json, sizeof(json), "{\"version\":\"%s\",\"semver\":\"%s\"}", VOIDSHELL_VERSION, VOIDSHELL_SEMVER);
-        send_response(sock, "application/json", json, strlen(json), 1);
+        reply_json(sock, 200, json);
         goto done;
     }
 
-    /* ---- API: session ---- */
-    if (strncmp(request, "GET /api/session", 16) == 0) {
-        char  *json = malloc(0x4000);
-        int    pos  = 0, i;
-
-        if (!json) goto done;
-        pthread_mutex_lock(&g_session_mutex);
-        pos = snprintf(json, 0x4000,
-                       "{\"count\":%d,\"installed\":[", g_session_count);
-        for (i = 0; i < g_session_count && i < 200; i++) {
-            if (i) json[pos++] = ',';
-            pos += snprintf(json + pos, 0x4000 - pos,
-                            "\"%s\"", g_session_installed[i]);
+    if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/session") == 0) {
+        char *json = malloc(0x4000);
+        strbuf_t sb;
+        int i;
+        if (!json) {
+            send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+            goto done;
         }
-        pos += snprintf(json + pos, 0x4000 - pos, "]}");
+        strbuf_init(&sb, json, 0x4000);
+        pthread_mutex_lock(&g_session_mutex);
+        strbuf_appendf(&sb, "{\"count\":%d,\"installed\":[", g_session_count);
+        for (i = 0; i < g_session_count && i < 200; i++) {
+            if (i) strbuf_append(&sb, ",");
+            strbuf_append(&sb, "\"");
+            strbuf_append_json_escaped(&sb, g_session_installed[i]);
+            strbuf_append(&sb, "\"");
+        }
+        strbuf_append(&sb, "]}");
         pthread_mutex_unlock(&g_session_mutex);
-        send_response(sock, "application/json", json, pos, 1);
+        send_http_response(sock, 200, "application/json", json, (long)sb.len, 1, 0);
         free(json);
         goto done;
     }
 
-    /* ---- API: notify ---- */
-    if (strncmp(request, "POST /api/notify", 16) == 0) {
-        char *body = strstr(request, "\r\n\r\n");
-        if (body) {
-            body += 4;
-            char msg[256];
-            strncpy(msg, body, sizeof(msg) - 1);
-            msg[sizeof(msg) - 1] = '\0';
+    if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/notify") == 0) {
+        char msg[256];
+        copy_body_trim(&req, msg, sizeof(msg));
+        if (msg[0])
             notify_system("%s", msg);
-        }
-        send_response(sock, "application/json", "{\"status\":\"ok\"}", 15, 1);
+        reply_json(sock, 200, "{\"status\":\"ok\"}");
         goto done;
     }
 
-    /* ---- API: images list ---- */
-    if (strncmp(request, "GET /api/images ", 16) == 0) {
+    if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/images") == 0) {
         static char img_json[MAX_IMAGE_MOUNTS * 256 + 8];
-        int len = image_mount_list_json(img_json, sizeof(img_json));
-        send_response(sock, "application/json", img_json, (size_t)len, 1);
+        int len = image_mount_list_json(img_json, (int)sizeof(img_json));
+        send_http_response(sock, 200, "application/json", img_json, len, 1, 0);
         goto done;
     }
 
-    /* ---- API: images unmount ---- */
-    if (strncmp(request, "POST /api/images/unmount", 24) == 0) {
-        char target[1024] = {0};
-        char *body = strstr(request, "\r\n\r\n");
-        if (body) {
-            body += 4;
-            int n = 0;
-            while (n < 1023 && body[n] && body[n] != '\r' && body[n] != '\n') {
-                target[n] = body[n]; n++;
-            }
-        }
-        bool ok = (target[0] != '\0') && image_mount_unmount_by_path(target);
-        const char *resp = ok ? "{\"status\":\"ok\"}" : "{\"status\":\"error\"}";
-        send_response(sock, "application/json", resp, strlen(resp), 1);
+    if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/images/unmount") == 0) {
+        char target[1024];
+        bool ok;
+        copy_body_trim(&req, target, sizeof(target));
+        ok = (target[0] != '\0') && image_mount_unmount_by_path(target);
+        reply_json(sock, 200, ok ? "{\"status\":\"ok\"}" : "{\"status\":\"error\"}");
         goto done;
     }
 
-    /* ---- Fallback: serve dashboard ---- */
+    if (strncmp(req.path, "/api/", 5) == 0) {
+        send_http_response(sock, 404, "application/json",
+                           "{\"status\":\"error\",\"error\":\"not found\"}", 38, 1, 0);
+        goto done;
+    }
+
     serve_dashboard(sock);
 
 done:
@@ -1405,7 +1475,7 @@ done:
  * thread_web_server  (addr 0x108380)
  * ============================================================
  * Single-threaded HTTP server on port 7007.
- * Uses select() with 2-second timeout so g_running is checked periodically.
+ * Uses select() with 1-second timeout so g_running / restart stop is checked.
  */
 void *thread_web_server(void *arg)
 {
@@ -1427,16 +1497,19 @@ void *thread_web_server(void *arg)
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
     addr.sin_port        = htons(WEBSERVER_PORT);
-    addr.sin_addr.s_addr = INADDR_ANY; /* 0.0.0.0 */
+    addr.sin_addr.s_addr = INADDR_ANY;
 
-    /* From binary: bound to 0.0.0.0:7007 (0x5f1b = port bytes in BE) */
     if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) goto done;
     if (listen(server_fd, 10) < 0) goto done;
 
-    while (g_running) {
+    pthread_mutex_lock(&g_web_mutex);
+    g_web_listen_fd = server_fd;
+    pthread_mutex_unlock(&g_web_mutex);
+
+    while (atomic_load(&g_running) && !g_web_stop) {
         FD_ZERO(&rfds);
         FD_SET(server_fd, &rfds);
-        tv.tv_sec  = 2;
+        tv.tv_sec  = 1;
         tv.tv_usec = 0;
 
         rc = select(server_fd + 1, &rfds, NULL, NULL, &tv);
@@ -1448,25 +1521,27 @@ void *thread_web_server(void *arg)
     }
 
 done:
+    pthread_mutex_lock(&g_web_mutex);
+    if (g_web_listen_fd == server_fd)
+        g_web_listen_fd = -1;
+    pthread_mutex_unlock(&g_web_mutex);
     close(server_fd);
     return NULL;
 }
 
 /* ============================================================
- * thread_pkg_server  (addr 0x106ac0)
+ * thread_pkg_server
  * ============================================================
- * PKG install server on port 12576 (0x3120).
- * Handles file uploads, install-from-existing, install-from-URL,
- * status queries, and PKG listing.
+ * PKG install server on port 9200.
  */
 void *thread_pkg_server(void *arg)
 {
     int   server_fd, client_fd;
     int   opt = 1;
     struct sockaddr_in addr;
-
-    /* Large receive buffer for file uploads */
     int rcvbuf = 0x200000;
+    fd_set rfds;
+    struct timeval tv;
 
     (void)arg;
 
@@ -1484,89 +1559,158 @@ void *thread_pkg_server(void *arg)
     if (bind(server_fd,   (struct sockaddr *)&addr, sizeof(addr)) < 0) goto done;
     if (listen(server_fd, 10) < 0) goto done;
 
-    while (g_running) {
+    pthread_mutex_lock(&g_web_mutex);
+    g_pkg_listen_fd = server_fd;
+    pthread_mutex_unlock(&g_web_mutex);
+
+    while (atomic_load(&g_running)) {
+        char *buf = NULL;
+        size_t n = 0;
+        int rc;
+        http_request_t req;
+
+        FD_ZERO(&rfds);
+        FD_SET(server_fd, &rfds);
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
+        if (select(server_fd + 1, &rfds, NULL, NULL, &tv) <= 0)
+            continue;
+
         client_fd = accept(server_fd, NULL, NULL);
         if (client_fd < 0) continue;
+        http_configure_client(client_fd);
 
-        char  *buf = malloc(0x10000);
-        if (!buf) { close(client_fd); continue; }
-        unsigned int n = recv(client_fd, buf, 0xffff, 0);
-        if ((int)n < 1) { free(buf); close(client_fd); continue; }
-        buf[n] = '\0';
-
-        /* Dispatch */
-        if (strncmp(buf, "POST /upload", 12) == 0) {
-            handle_pkg_upload_optimized(client_fd, buf, (int)n);
+        /* Read headers first; uploads stream the body themselves. */
+        {
+            size_t cap = 8192;
+            buf = malloc(cap);
+            if (!buf) { close(client_fd); continue; }
+            n = 0;
+            buf[0] = '\0';
+            while (!strstr(buf, "\r\n\r\n")) {
+                ssize_t got;
+                if (n + 1 >= cap) {
+                    char *grown;
+                    if (cap >= 65536) break;
+                    cap *= 2;
+                    grown = realloc(buf, cap);
+                    if (!grown) break;
+                    buf = grown;
+                }
+                got = recv(client_fd, buf + n, cap - 1 - n, 0);
+                if (got <= 0) break;
+                n += (size_t)got;
+                buf[n] = '\0';
+            }
+        }
+        if (n < 1 || !strstr(buf, "\r\n\r\n")) {
             free(buf);
-            continue; /* handle_pkg_upload_optimized closes the socket */
+            close(client_fd);
+            continue;
         }
 
-        if (strncmp(buf, "GET /status", 11) == 0) {
-            long slen = strlen(g_pkg_status_log);
-            char hdr[512];
-            snprintf(hdr, sizeof(hdr),
-                     "HTTP/1.1 200 OK\r\n" CORS_HEADERS
-                     "Content-Type: text/plain\r\nContent-Length: %ld\r\n"
-                     "Connection: close\r\n\r\n", slen);
-            send(client_fd, hdr, strlen(hdr), 0);
-            send(client_fd, g_pkg_status_log, slen, 0);
+        if (http_parse_request_line(buf, &req) != 0) {
+            send_cors_response(client_fd, "400 Bad Request", "text/plain", "");
+            free(buf);
+            close(client_fd);
+            continue;
+        }
 
-        } else if (strncmp(buf, "GET /list", 9) == 0) {
+        if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/upload") == 0) {
+            handle_pkg_upload_optimized(client_fd, buf, (int)n);
+            free(buf);
+            continue;
+        }
+
+        /* Finish reading the declared body for the remaining POST routes. */
+        rc = 0;
+        if (strcmp(req.method, "POST") == 0) {
+            char *full = NULL;
+            size_t full_len = 0;
+            /* Re-read is unnecessary if headers already include the body; copy what we have
+             * and keep receiving until Content-Length is satisfied. */
+            http_parse_headers(buf, n, &req);
+            if (req.content_length > 0) {
+                size_t have = n - (size_t)(req.body - buf);
+                while (have < (size_t)req.content_length) {
+                    ssize_t got;
+                    if (n + 1 >= 65536) break;
+                    buf = realloc(buf, n + 4096);
+                    if (!buf) break;
+                    got = recv(client_fd, buf + n, 4095, 0);
+                    if (got <= 0) break;
+                    n += (size_t)got;
+                    buf[n] = '\0';
+                    have += (size_t)got;
+                }
+                http_parse_headers(buf, n, &req);
+            }
+            (void)full;
+            (void)full_len;
+            (void)rc;
+        }
+
+        if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/status") == 0) {
+            char status_copy[0x400];
+            pthread_mutex_lock(&g_pkg_mutex);
+            memcpy(status_copy, g_pkg_status_log, sizeof(status_copy));
+            pthread_mutex_unlock(&g_pkg_mutex);
+            send_http_response(client_fd, 200, "text/plain", status_copy,
+                               (long)strlen(status_copy), 1, 1);
+
+        } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/list") == 0) {
             scan_pkgs_to_json();
-            long jlen = strlen(g_pkg_list_json);
-            char hdr[512];
-            snprintf(hdr, sizeof(hdr),
-                     "HTTP/1.1 200 OK\r\n" CORS_HEADERS
-                     "Content-Type: application/json\r\nContent-Length: %ld\r\n"
-                     "Connection: close\r\n\r\n", jlen);
-            send(client_fd, hdr,             strlen(hdr), 0);
-            send(client_fd, g_pkg_list_json, jlen,        0);
+            pthread_mutex_lock(&g_pkg_mutex);
+            send_http_response(client_fd, 200, "application/json", g_pkg_list_json,
+                               (long)strlen(g_pkg_list_json), 1, 1);
+            pthread_mutex_unlock(&g_pkg_mutex);
 
-        } else if (strncmp(buf, "POST /install_existing", 22) == 0) {
-            char *body = strstr(buf, "\r\n\r\n");
-            if (body) {
-                char *path = strdup(body + 4);
-                /* Strip leading '"' if present */
-                char *start = path + (path[0] == '"');
-                long  plen  = strlen(start);
-                if (start[plen - 1] == '"') start[plen - 1] = '\0';
-                char *path2 = strdup(start);
+        } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/install_existing") == 0) {
+            char path[1024];
+            copy_body_trim(&req, path, sizeof(path));
+            if (path[0] == '"') {
+                size_t plen = strlen(path);
+                if (plen >= 2 && path[plen - 1] == '"')
+                    path[plen - 1] = '\0';
+                memmove(path, path + 1, strlen(path + 1) + 1);
+            }
+            if (path[0] != '\0') {
                 pthread_t tid;
-                pthread_create(&tid, NULL, thread_installer_worker, path2);
-                pthread_detach(tid);
-                free(path);
+                char *path2 = strdup(path);
+                if (path2) {
+                    pthread_create(&tid, NULL, thread_installer_worker, path2);
+                    pthread_detach(tid);
+                }
             }
             send_cors_response(client_fd, "200 OK", "application/json",
                                "{\"status\":\"ok\"}");
 
-        } else if (strncmp(buf, "POST /api/install_url", 21) == 0) {
-            char *body = strstr(buf, "\r\n\r\n");
-            if (body) {
-                char *url_start = strstr(body + 4, "\r\n\r\n");
-                if (!url_start) url_start = body + 4;
-                /* Find end of URL */
-                char *url_end = strpbrk(url_start, "\"'} \r\n");
-                if (url_end) *url_end = '\0';
-                char *url = strdup(url_start);
+        } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/install_url") == 0) {
+            char url[1024];
+            char *url_end;
+            copy_body_trim(&req, url, sizeof(url));
+            url_end = strpbrk(url, "\"'} \r\n");
+            if (url_end) *url_end = '\0';
+            if (url[0] != '\0') {
                 pthread_t tid;
-                pthread_create(&tid, NULL, thread_installer_worker, url);
-                pthread_detach(tid);
+                char *dup = strdup(url);
+                if (dup) {
+                    pthread_create(&tid, NULL, thread_installer_worker, dup);
+                    pthread_detach(tid);
+                }
             }
             send_cors_response(client_fd, "200 OK", "application/json",
                                "{\"status\":\"ok\"}");
 
-        } else if (strncmp(buf, "POST /delete", 12) == 0) {
-            char *body = strstr(buf, "\r\n\r\n");
-            if (body) {
-                char *p = body + 4;
-                /* Reject path traversal attempts */
-                if ((strstr(p, ".pkg") || strstr(p, ".PKG")) && !strstr(p, ".."))
-                    unlink(p);
-            }
+        } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/delete") == 0) {
+            char path[1024];
+            copy_body_trim(&req, path, sizeof(path));
+            if (pkg_delete_allowed(path))
+                unlink(path);
             send_cors_response(client_fd, "200 OK", "application/json",
                                "{\"status\":\"ok\"}");
 
-        } else if (strncmp(buf, "OPTIONS", 7) == 0) {
+        } else if (strcmp(req.method, "OPTIONS") == 0) {
             send_cors_response(client_fd, "200 OK", "text/plain", "");
         } else {
             send_cors_response(client_fd, "404 Not Found", "text/plain", "");
@@ -1577,6 +1721,10 @@ void *thread_pkg_server(void *arg)
     }
 
 done:
+    pthread_mutex_lock(&g_web_mutex);
+    if (g_pkg_listen_fd == server_fd)
+        g_pkg_listen_fd = -1;
+    pthread_mutex_unlock(&g_web_mutex);
     close(server_fd);
     return NULL;
 }

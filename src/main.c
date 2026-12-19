@@ -39,6 +39,50 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <errno.h>
+
+static pthread_mutex_t g_main_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_main_cond  = PTHREAD_COND_INITIALIZER;
+
+void wake_main_loop(void)
+{
+    pthread_mutex_lock(&g_main_mutex);
+    pthread_cond_signal(&g_main_cond);
+    pthread_mutex_unlock(&g_main_mutex);
+}
+
+static void on_shutdown_signal(int sig)
+{
+    (void)sig;
+    atomic_store(&g_running, 0);
+}
+
+static void wait_main_loop_ms(int timeout_ms)
+{
+    while (timeout_ms > 0 && atomic_load(&g_running)) {
+        struct timespec ts;
+        int slice = timeout_ms > 1000 ? 1000 : timeout_ms;
+        int rc;
+
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += slice / 1000;
+        ts.tv_nsec += (long)(slice % 1000) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_mutex_lock(&g_main_mutex);
+        rc = 0;
+        if (atomic_load(&g_running))
+            rc = pthread_cond_timedwait(&g_main_cond, &g_main_mutex, &ts);
+        pthread_mutex_unlock(&g_main_mutex);
+        if (rc == 0)
+            return;
+        timeout_ms -= slice;
+    }
+}
 
 /* ---- init_work_dirs  (0x1004f0) ---- */
 /*
@@ -181,7 +225,7 @@ void *thread_stats_monitor(void *arg)
             first = 0;
         }
 
-        sceKernelUsleep(2000000);
+        wait_main_loop_ms(2000);
 
         /* Time-jump / wake detection */
         time_t t_now = time(NULL);
@@ -292,6 +336,10 @@ static void *thread_image_scan_loop(void *arg)
  */
 int main(void)
 {
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGTERM, on_shutdown_signal);
+    signal(SIGINT, on_shutdown_signal);
+
     /* --- 1. Privilege escalation --- */
     setuid(0);
     /* setgid(0) omitted — not exported by ps5-payload-sdk libkernel_sys;
@@ -325,13 +373,15 @@ int main(void)
     /* --- 8. Auto-detect local IP via UDP connect trick --- */
     detect_local_ip();
 
-    /* --- 9. Spawn web server thread (if enabled) --- */
+    /* --- 9. Initial library refresh so /api/library is ready when HTTP starts --- */
+    refresh_library();
+
+    /* --- 10. Spawn web server thread (if enabled) --- */
     if (g_enable_web_server) {
         pthread_create(&g_tid_webserver, NULL, thread_web_server, NULL);
-        pthread_detach(g_tid_webserver);
     }
 
-    /* --- 10. Spawn stats and autorun threads --- */
+    /* --- 11. Spawn stats and autorun threads --- */
     {
         pthread_t tid_stats, tid_autorun;
         pthread_create(&tid_stats,   NULL, thread_stats_monitor,    NULL);
@@ -340,16 +390,10 @@ int main(void)
         pthread_detach(tid_autorun);
     }
 
-    /* --- 11. Wait 5 s for threads to settle --- */
-    sceKernelUsleep(5000000);
-
     /* --- 12. Startup notification --- */
     notify_system("VoidShell %s Loaded\n%s\nhttp://%s:%d",
                   VOIDSHELL_VERSION, "VoidWhisper",
                   g_ip_address, WEBSERVER_PORT);
-
-    /* --- 13. Initial library refresh --- */
-    refresh_library();
 
     /* --- 14. Initial scan of all paths --- */
     scan_all_paths();
@@ -374,8 +418,30 @@ int main(void)
     }
 
     /* --- 18. Main scan loop --- */
-    while (g_running) {
-        int sleep_us = 1000000;  /* default: 1 s (used when paused) */
+    while (atomic_load(&g_running)) {
+        int sleep_ms = 1000;  /* default: 1 s (used when paused) */
+        char launch_id[0x20];
+
+        /* Launch is accepted even while the scanner is paused. */
+        pthread_mutex_lock(&g_cmd_mutex);
+        memcpy(launch_id, g_cmd_launch_id, sizeof(launch_id));
+        if (launch_id[0] != '\0')
+            memset(g_cmd_launch_id, 0, sizeof(g_cmd_launch_id));
+        pthread_mutex_unlock(&g_cmd_mutex);
+
+        if (launch_id[0] != '\0') {
+            int foreground_user_id = 0;
+            sceUserServiceGetForegroundUser(&foreground_user_id);
+            struct {
+                unsigned int size;
+                unsigned int user_id;
+                char         reserved[0x18];
+            } launch_params;
+            memset(&launch_params, 0, sizeof(launch_params));
+            launch_params.size    = 0x20;
+            launch_params.user_id = (unsigned int)foreground_user_id;
+            sceSystemServiceLaunchApp(launch_id, NULL, &launch_params);
+        }
 
         if (!g_paused) {
             /* Handle explicit rescan command */
@@ -385,26 +451,6 @@ int main(void)
                 refresh_library();
                 for (int ci = 0; ci < PATH_CACHE_SLOTS; ci++)
                     path_cache[ci].valid = 0;
-            }
-
-            /* Handle launch command */
-            if (g_cmd_launch_id[0] != '\0') {
-                int foreground_user_id = 0;
-                sceUserServiceGetForegroundUser(&foreground_user_id);
-                /* Launch params struct (0x20 bytes):
-                 *   +0x00  size     = 0x20
-                 *   +0x04  user_id
-                 *   +0x08  reserved (zeroed) */
-                struct {
-                    unsigned int size;
-                    unsigned int user_id;
-                    char         reserved[0x18];
-                } launch_params;
-                memset(&launch_params, 0, sizeof(launch_params));
-                launch_params.size    = 0x20;
-                launch_params.user_id = foreground_user_id;
-                sceSystemServiceLaunchApp(g_cmd_launch_id, NULL, &launch_params);
-                memset(g_cmd_launch_id, 0, sizeof(g_cmd_launch_id));
             }
 
             /* Refresh library if dirty flag set by another thread */
@@ -417,12 +463,19 @@ int main(void)
             scan_all_paths();
 
             /* Use config-driven scan interval */
-            sleep_us = g_scan_interval * 1000000;
+            pthread_mutex_lock(&g_config_mutex);
+            sleep_ms = g_scan_interval * 1000;
+            pthread_mutex_unlock(&g_config_mutex);
         }
 
-        sceKernelUsleep(sleep_us);
+        wait_main_loop_ms(sleep_ms);
     }
 
+    webserver_request_stop();
+    wake_main_loop();
+    if (g_enable_web_server)
+        pthread_join(g_tid_webserver, NULL);
     image_mount_shutdown();
+    unlink("/data/voidshell/voidshell.pid");
     return 0;
 }

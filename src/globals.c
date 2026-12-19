@@ -17,7 +17,7 @@
 /* ----------------------------------------------------------
  * Main loop control
  * ---------------------------------------------------------- */
-volatile int  g_running        = 1;
+_Atomic int   g_running        = 1;
 volatile char g_paused         = 0;
 volatile char g_cmd_rescan     = 0;
 volatile char g_library_dirty  = 0;
@@ -32,6 +32,8 @@ pthread_mutex_t g_sentinel_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_stats_mutex    = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_config_mutex   = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_session_mutex  = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_cmd_mutex      = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_pkg_mutex      = PTHREAD_MUTEX_INITIALIZER;
 pthread_t       g_tid_webserver;
 
 /* ----------------------------------------------------------
