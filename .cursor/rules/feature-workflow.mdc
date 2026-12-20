@@ -1,0 +1,17 @@
+---
+description: Every feature or fix lives on its own branch and is delivered through a pull request
+alwaysApply: true
+---
+
+# Branch and PR workflow
+
+`master` is the default branch.
+
+- Start every feature or fix from current `master` on a new branch (`feature/<topic>` or `fix/<topic>`). Stacked follow-up branches may start from their parent branch so parent changes are available when building.
+- Never commit feature or fix work to `master`; never push to `master` unless the user explicitly asks.
+- Before switching branches, check for uncommitted changes. If the worktree is dirty, stop and ask the user.
+- Deliver the branch as a pull request (`gh pr create`) with a summary and a test plan.
+- Keep each PR below 100 changed files. Prefer cohesive, independently testable vertical slices.
+- For stacked PRs, base each follow-up PR on its parent branch while open, then merge in order. Before each follow-up PR merges, make sure it targets `master`.
+- Keep AI attribution (`Co-authored-by:` trailers) intact on agent-authored commits.
+- Run `make test`, the UI checks, `python3 test_fixes.py`, and the Docker build before pushing.

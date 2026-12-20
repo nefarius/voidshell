@@ -19,7 +19,7 @@
  * which is how clients tell the fork apart while "version" stays V1.1). The release build overrides it with
  * -DVOIDSHELL_SEMVER from the tag (see the Makefile and Dockerfile). */
 #ifndef VOIDSHELL_SEMVER
-#define VOIDSHELL_SEMVER   "1.1.1-nefarius.4"
+#define VOIDSHELL_SEMVER   "1.1.1-nefarius.6"
 #endif
 
 /* ----------------------------------------------------------

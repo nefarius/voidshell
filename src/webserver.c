@@ -13,7 +13,7 @@
  *   GET  /api/logs         -> last 64KB of debug.log
  *   GET  /api/logs/clear   -> truncate debug.log
  *   POST /api/logs/clear   -> truncate debug.log
- *   POST /api/send_payload -> send ELF payload to 127.0.0.1:15651
+ *   POST /api/send_payload -> send ELF payload to 127.0.0.1:9021
  *   GET  /api/processes    -> JSON: running processes (pid, name)
  *   POST /api/kill         -> SIGKILL the process whose pid is the body
  *   POST /api/launch       -> set g_cmd_launch_id
@@ -25,7 +25,7 @@
  *   GET  /api/images       -> JSON: currently mounted images (image_cache)
  *   POST /api/images/unmount -> unmount image by source path (body = path)
  *
- * PKG server (port 12576):
+ * PKG server (port 9200):
  *   POST /upload               -> upload PKG file, start install
  *   GET  /status               -> current install status string
  *   GET  /list                 -> JSON: available PKG files

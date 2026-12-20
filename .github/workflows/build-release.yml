@@ -2,19 +2,48 @@ name: Build and Release
 
 on:
   push:
-    branches: [master, main]
+    branches: [master]
     tags: ["v*"]
   pull_request:
-    branches: [master, main]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  test:
+    name: Host tests
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Host C tests
+        run: make test
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: UI typecheck, unit tests, and build
+        working-directory: ui
+        run: |
+          bun install --frozen-lockfile
+          bunx tsc --noEmit
+          bun test
+          bun run build
+          test -f ../www/index.html
+          ! grep -q 'cdn.tailwindcss.com' ../www/index.html
+
+      - name: Protocol and source checks
+        run: python3 test_fixes.py
+
   build:
     name: Build voidshell.elf
     runs-on: ubuntu-24.04
+    needs: test
 
     steps:
       - name: Checkout
@@ -26,7 +55,7 @@ jobs:
       # Pinned SDK and bun versions live in the Dockerfile.
       - name: Build with Docker
         run: |
-          # A tag such as v1.1.1-nefarius.4 reports 1.1.1-nefarius.4 as "semver"; other builds keep the default in types.h.
+          # A tag such as v1.1.1-nefarius.6 reports 1.1.1-nefarius.6 as "semver"; other builds keep the default in types.h.
           SEMVER=""
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             SEMVER="${GITHUB_REF_NAME#v}"
@@ -59,13 +88,12 @@ jobs:
             dist/SHA256SUMS
           generate_release_notes: true
           fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-rc.') }}
           body: |
-            Fork build of [amilarajans/voidshell](https://github.com/amilarajans/voidshell) v1.1.1.
+            Fork build of [amilarajans/voidshell](https://github.com/amilarajans/voidshell) V1.1.
 
-            Changes: a fix for the payload not loading on firmware that does not export
-            `sceAppInstUtilAppInstallTitleDir` (observed on 13.40): the symbol is now resolved at runtime
-            (upstream PR [#2](https://github.com/amilarajans/voidshell/pull/2)), a `running_app` field, and a
-            `firmware` field (e.g. `"13.40"`) in `GET /api/stats`. Built reproducibly with
-            the Dockerfile (ps5-payload-sdk v0.45). No support promise; prefer upstream once it ships the fix.
+            This release keeps `"version":"V1.1"` and reports the tag as `semver`. The dashboard is a
+            single HTML file with compiled CSS. PKG uploads listen on port 9200. Built reproducibly
+            with the Dockerfile (ps5-payload-sdk v0.45).
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
