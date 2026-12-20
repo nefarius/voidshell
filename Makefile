@@ -48,6 +48,7 @@ SRCS := \
     webserver.c   \
     http_util.c   \
     image_mount.c \
+    instance.c    \
     sqlite3.c
 
 OBJS := $(addprefix $(BUILDDIR)/,$(SRCS:.c=.o))

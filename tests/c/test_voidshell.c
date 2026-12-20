@@ -4,7 +4,10 @@
 #include "config.h"
 #include "logging.h"
 #include "types.h"
+#include "instance.h"
 
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -180,6 +183,178 @@ static void test_config(void)
     CHECK(g_whitelist_count == 0, "config reload resets whitelist");
 }
 
+#define FAKE_MAX 8
+
+struct fake_proc {
+    int pid;
+    char name[20];
+    int alive;
+    int ignore_term;
+    int reuse_as_other;
+};
+
+static struct fake_proc g_fake[FAKE_MAX];
+static int g_fake_count;
+static int g_kills[FAKE_MAX];
+static int g_kill_count;
+static int g_terms[FAKE_MAX];
+static int g_term_count;
+
+static void fake_reset(void)
+{
+    memset(g_fake, 0, sizeof(g_fake));
+    g_fake_count = 0;
+    g_kill_count = 0;
+    g_term_count = 0;
+}
+
+static void fake_add(int pid, const char *name, int ignore_term, int reuse_as_other)
+{
+    struct fake_proc *p = &g_fake[g_fake_count++];
+    p->pid = pid;
+    strncpy(p->name, name, sizeof(p->name) - 1);
+    p->alive = 1;
+    p->ignore_term = ignore_term;
+    p->reuse_as_other = reuse_as_other;
+}
+
+static struct fake_proc *fake_find(int pid)
+{
+    int i;
+    for (i = 0; i < g_fake_count; i++) {
+        if (g_fake[i].pid == pid)
+            return &g_fake[i];
+    }
+    return NULL;
+}
+
+static int fake_list(instance_process_cb cb, void *ctx)
+{
+    int i;
+    int count = 0;
+    for (i = 0; i < g_fake_count; i++) {
+        if (!g_fake[i].alive)
+            continue;
+        count++;
+        if (cb(g_fake[i].pid, g_fake[i].name, ctx))
+            break;
+    }
+    return count;
+}
+
+static int fake_signal(int pid, int sig)
+{
+    struct fake_proc *p = fake_find(pid);
+    if (!p || !p->alive) {
+        errno = ESRCH;
+        return -1;
+    }
+    if (sig == 0)
+        return 0;
+    if (sig == SIGTERM) {
+        g_terms[g_term_count++] = pid;
+        if (p->reuse_as_other) {
+            strncpy(p->name, "kstuff.elf", sizeof(p->name) - 1);
+            p->ignore_term = 1;
+            return 0;
+        }
+        if (!p->ignore_term)
+            p->alive = 0;
+        return 0;
+    }
+    if (sig == SIGKILL) {
+        g_kills[g_kill_count++] = pid;
+        p->alive = 0;
+        return 0;
+    }
+    errno = EINVAL;
+    return -1;
+}
+
+static void fake_sleep(int ms)
+{
+    (void)ms;
+}
+
+static void test_pidfile(void)
+{
+    const char *path = "build/voidshell.pid";
+    mkdir("build", 0777);
+    unlink(path);
+    unlink("build/voidshell.pid.tmp");
+
+    CHECK(pidfile_read(path) == -1, "pidfile_read missing file");
+    CHECK(pidfile_write(path, 1) != 0, "pidfile_write rejects pid 1");
+    CHECK(pidfile_write(path, 108) == 0, "pidfile_write stores pid");
+    CHECK(pidfile_read(path) == 108, "pidfile_read returns stored pid");
+    CHECK(pidfile_remove_if_owned(path, 90) == 0, "owned unlink leaves another pid");
+    CHECK(pidfile_read(path) == 108, "pid file still present after foreign unlink");
+    CHECK(pidfile_remove_if_owned(path, 108) == 1, "owned unlink removes matching pid");
+    CHECK(pidfile_read(path) == -1, "pid file gone after owned unlink");
+}
+
+static void test_proc_name(void)
+{
+    CHECK(is_voidshell_proc_name("voidshell.elf"), "voidshell.elf is a VoidShell name");
+    CHECK(is_voidshell_proc_name("payload.elf"), "payload.elf is a legacy VoidShell name");
+    CHECK(!is_voidshell_proc_name("pldmgr.elf"), "pldmgr.elf is not VoidShell");
+    CHECK(!is_voidshell_proc_name("elfldr.elf"), "elfldr.elf is not VoidShell");
+    CHECK(!is_voidshell_proc_name("mini-syscore.elf"), "mini-syscore.elf is not VoidShell");
+    CHECK(!is_voidshell_proc_name("SceShellUI"), "SceShellUI is not VoidShell");
+    CHECK(!is_voidshell_proc_name("ftpsrv.elf"), "ftpsrv.elf is not VoidShell");
+    CHECK(!is_voidshell_proc_name(NULL), "null name is not VoidShell");
+}
+
+static void test_terminate(void)
+{
+    const char *path = "build/voidshell.pid";
+    int rc;
+
+    mkdir("build", 0777);
+
+    fake_reset();
+    fake_add(40, "voidshell.elf", 0, 0);
+    fake_add(41, "payload.elf", 0, 0);
+    unlink(path);
+    rc = instance_terminate_existing(path, "voidshell.elf", 99, fake_list, fake_signal, fake_sleep);
+    CHECK(rc == 0 && !fake_find(40)->alive && fake_find(41)->alive,
+          "terminate stops named voidshell.elf and leaves unrelated payload.elf");
+
+    fake_reset();
+    fake_add(90, "payload.elf", 0, 0);
+    pidfile_write(path, 90);
+    rc = instance_terminate_existing(path, "voidshell.elf", 99, fake_list, fake_signal, fake_sleep);
+    CHECK(rc == 0 && !fake_find(90)->alive, "terminate stops legacy payload.elf from the pid file");
+
+    fake_reset();
+    fake_add(31, "ftpsrv.elf", 0, 0);
+    pidfile_write(path, 31);
+    rc = instance_terminate_existing(path, "voidshell.elf", 99, fake_list, fake_signal, fake_sleep);
+    CHECK(rc == 0 && fake_find(31)->alive, "terminate ignores a pid file that names another payload");
+
+    fake_reset();
+    fake_add(50, "voidshell.elf", 1, 0);
+    unlink(path);
+    rc = instance_terminate_existing(path, "voidshell.elf", 99, fake_list, fake_signal, fake_sleep);
+    CHECK(rc == 0 && !fake_find(50)->alive && g_kill_count == 1 && g_kills[0] == 50,
+          "terminate falls back to SIGKILL when SIGTERM is ignored");
+
+    fake_reset();
+    fake_add(60, "voidshell.elf", 1, 1);
+    unlink(path);
+    rc = instance_terminate_existing(path, "voidshell.elf", 99, fake_list, fake_signal, fake_sleep);
+    CHECK(rc != 0 && fake_find(60)->alive && g_kill_count == 0,
+          "terminate does not SIGKILL a reused pid whose name changed");
+
+    fake_reset();
+    fake_add(70, "voidshell.elf", 0, 0);
+    unlink(path);
+    rc = instance_terminate_existing(path, "voidshell.elf", 70, fake_list, fake_signal, fake_sleep);
+    CHECK(rc == 0 && fake_find(70)->alive, "terminate does not stop this process");
+
+    unlink(path);
+}
+
 static void test_logging(void)
 {
     struct stat st;
@@ -202,6 +377,9 @@ int main(void)
     test_split_http();
     test_max_body_http();
     test_config();
+    test_pidfile();
+    test_proc_name();
+    test_terminate();
     test_logging();
     if (g_fails) {
         printf("%d failed\n", g_fails);
