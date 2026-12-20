@@ -19,11 +19,12 @@
 #define VOIDSHELL_VERSION  "V1.1"
 
 /* Canonical public SemVer of this build, reported as "semver" by GET /api/version
- * and GET /api/stats (upstream has no such field). Increment it on every public
- * release. The release build overrides it with -DVOIDSHELL_SEMVER from the tag
- * (see the Makefile and Dockerfile). */
+ * and GET /api/stats (upstream has no such field). Release and CI builds stamp it
+ * from Git v* tags via -DVOIDSHELL_SEMVER (scripts/resolve-version.sh, Makefile,
+ * and Dockerfile). Keep the fallback as a non-release sentinel so unstamped builds
+ * never impersonate a release. */
 #ifndef VOIDSHELL_SEMVER
-#define VOIDSHELL_SEMVER   "1.2.0"
+#define VOIDSHELL_SEMVER   "0.0.0-dev"
 #endif
 
 /* ----------------------------------------------------------

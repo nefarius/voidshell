@@ -17,6 +17,7 @@ with the real index.html against mock PS5 API data.
 import io
 import json
 import re
+import subprocess
 import sys
 import socket
 import threading
@@ -239,6 +240,44 @@ def test_static_image_mount() -> None:
           '"/api/stats"' in ws and "semver" in ws and "VOIDSHELL_SEMVER" in ws)
     check("API  types.h keeps frozen VOIDSHELL_VERSION V1.1",
           '#define VOIDSHELL_VERSION  "V1.1"' in slurp(ROOT / "src" / "types.h"))
+    check("API  types.h keeps non-release 0.0.0-dev fallback for VOIDSHELL_SEMVER",
+          '#define VOIDSHELL_SEMVER   "0.0.0-dev"' in slurp(ROOT / "src" / "types.h"))
+
+    # --- scripts/resolve-version.sh: Git tag -> SemVer stamping ---
+    resolver = ROOT / "scripts" / "resolve-version.sh"
+    def run_resolver(*args):
+        return subprocess.run(
+            ["bash", str(resolver), *args],
+            capture_output=True, text=True, check=False,
+        )
+
+    r_tag = run_resolver("--ref", "refs/tags/v1.2.0", "--describe", "")
+    check("VER  resolve-version.sh stamps exact release tag v1.2.0 -> 1.2.0",
+          r_tag.returncode == 0 and r_tag.stdout.strip() == "1.2.0", r_tag.stderr.strip())
+    r_rc = run_resolver("--ref", "refs/tags/v1.2.0-rc.1", "--describe", "")
+    check("VER  resolve-version.sh stamps prerelease tag v1.2.0-rc.1 -> 1.2.0-rc.1",
+          r_rc.returncode == 0 and r_rc.stdout.strip() == "1.2.0-rc.1", r_rc.stderr.strip())
+    r_bad = run_resolver("--ref", "refs/tags/v1.2", "--describe", "")
+    check("VER  resolve-version.sh rejects non-SemVer release tag v1.2",
+          r_bad.returncode != 0)
+    r_bad_zero = run_resolver("--ref", "refs/tags/v1.2.0-01", "--describe", "")
+    check("VER  resolve-version.sh rejects leading-zero numeric prerelease v1.2.0-01",
+          r_bad_zero.returncode != 0)
+    r_exact = run_resolver("--ref", "refs/heads/master", "--describe", "v1.2.0-0-gabcdef0")
+    check("VER  resolve-version.sh stamps exact describe v1.2.0-0 -> 1.2.0",
+          r_exact.returncode == 0 and r_exact.stdout.strip() == "1.2.0", r_exact.stdout.strip())
+    r_post = run_resolver("--ref", "refs/heads/master", "--describe", "v1.2.0-3-gabcdef0")
+    check("VER  resolve-version.sh derives MinVer-style 1.2.1-alpha.0.3 after release tag",
+          r_post.returncode == 0 and r_post.stdout.strip() == "1.2.1-alpha.0.3", r_post.stdout.strip())
+    r_pre_post = run_resolver("--ref", "refs/heads/master", "--describe", "v1.2.0-rc.1-2-gabcdef0")
+    check("VER  resolve-version.sh derives 1.2.0-rc.1.2 after prerelease tag",
+          r_pre_post.returncode == 0 and r_pre_post.stdout.strip() == "1.2.0-rc.1.2", r_pre_post.stdout.strip())
+    r_fork_post = run_resolver("--ref", "refs/heads/master", "--describe", "v1.1.1-nefarius.5-15-g4bc8649")
+    check("VER  resolve-version.sh derives 1.1.1-nefarius.5.15 after fork prerelease tag",
+          r_fork_post.returncode == 0 and r_fork_post.stdout.strip() == "1.1.1-nefarius.5.15", r_fork_post.stdout.strip())
+    r_none = run_resolver("--ref", "refs/heads/master", "--describe", "")
+    check("VER  resolve-version.sh falls back to 0.0.0-dev with no tags",
+          r_none.returncode == 0 and r_none.stdout.strip() == "0.0.0-dev", r_none.stdout.strip())
     check("API  webserver.c GET /api/processes route calls list_processes()",
           '"/api/processes"' in ws and "list_processes(" in ws)
     check("API  webserver.c POST /api/kill route calls kill_process()",

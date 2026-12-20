@@ -8,8 +8,15 @@ SRCDIR   := src
 BUILDDIR := build
 
 # Flags
-# Release builds pass VOIDSHELL_SEMVER (for example 1.2.0, from the tag); empty keeps the default in types.h.
-SEMVER_FLAG := $(if $(VOIDSHELL_SEMVER),-DVOIDSHELL_SEMVER='"$(VOIDSHELL_SEMVER)"')
+# Release/CI builds pass VOIDSHELL_SEMVER (for example 1.2.0, from a Git v* tag).
+# Local builds with .git derive it via scripts/resolve-version.sh; builds without
+# .git (such as an unstamped Docker build) fall back to 0.0.0-dev in src/types.h.
+ifeq ($(strip $(VOIDSHELL_SEMVER)),)
+ifneq ($(wildcard .git),)
+VOIDSHELL_SEMVER := $(shell ./scripts/resolve-version.sh 2>/dev/null)
+endif
+endif
+SEMVER_FLAG := $(if $(strip $(VOIDSHELL_SEMVER)),-DVOIDSHELL_SEMVER='"$(strip $(VOIDSHELL_SEMVER))"')
 
 CFLAGS  := $(SEMVER_FLAG) -O2 -Wall -Wextra -Werror -Wno-unused-function -D_BSD_SOURCE -std=gnu11 \
            -ffunction-sections -fdata-sections \
