@@ -121,6 +121,8 @@ def test_static_webserver() -> None:
     check('PORT  PKG server listens on 9200', 'PKGSERVER_PORT  9200' in header)
     check('PORT  payload inject uses elfldr port 9021', 'ELFLDR_PORT     9021' in header)
     check('API   GET /api/version still reports VOIDSHELL_SEMVER', 'VOIDSHELL_SEMVER' in src)
+    check('API   GET /api/stats reports frozen version and VOIDSHELL_SEMVER',
+          'VOIDSHELL_VERSION' in src and 'semver' in src and 'VOIDSHELL_SEMVER' in src)
     check('API   POST /api/kill still requires X-VoidShell-Request', 'X-VoidShell-Request' in src)
 
 
@@ -233,6 +235,10 @@ def test_static_image_mount() -> None:
     # Each route block (up to the next "/* ---- API" marker) has to call its helper, not merely mention it.
     check("API  webserver.c reports VOIDSHELL_SEMVER in GET /api/version",
           '"/api/version"' in ws and "VOIDSHELL_SEMVER" in ws and "VOIDSHELL_SEMVER" in slurp(ROOT / "src" / "types.h"))
+    check("API  webserver.c reports VOIDSHELL_SEMVER in GET /api/stats",
+          '"/api/stats"' in ws and "semver" in ws and "VOIDSHELL_SEMVER" in ws)
+    check("API  types.h keeps frozen VOIDSHELL_VERSION V1.1",
+          '#define VOIDSHELL_VERSION  "V1.1"' in slurp(ROOT / "src" / "types.h"))
     check("API  webserver.c GET /api/processes route calls list_processes()",
           '"/api/processes"' in ws and "list_processes(" in ws)
     check("API  webserver.c POST /api/kill route calls kill_process()",
@@ -373,7 +379,7 @@ class MockHandler(BaseHTTPRequestHandler):
                 "cpu": 48.3, "soc": 55.7, "sys_uptime": 7200,
                 "active_game": "MENU", "running_app": "", "fan_active": False,
                 "total": len(MOCK_GAMES), "ps5": 2, "ps4": 1,
-                "session_count": 1, "version": "V1.1", "firmware": "13.40",
+                "session_count": 1, "version": "V1.1", "semver": "1.2.0", "firmware": "13.40",
             }),
             "/api/library": lambda: self._json({"games": MOCK_GAMES}),
             "/api/payloads": lambda: self._json({"payloads": [
@@ -383,7 +389,7 @@ class MockHandler(BaseHTTPRequestHandler):
             "/api/session": lambda: self._json({
                 "count": 1, "installed": ["PPSA01234"],
             }),
-            "/api/version": lambda: self._json({"version": "V1.1", "semver": "1.1.1-nefarius.4"}),
+            "/api/version": lambda: self._json({"version": "V1.1", "semver": "1.2.0"}),
             "/api/processes": lambda: self._json({"processes": [
                 {"pid": 1234, "name": "pldmgr_v0.6.3.el"},
                 {"pid": 1300, "name": "SceShellUI"},
@@ -694,7 +700,9 @@ def test_protocol(rest_port: int = MOCK_PORT, pkg_port: int = PKG_MOCK_PORT) -> 
     try:
         s, _, b = http_get("/api/stats", rest_port)
         data = json.loads(b)
-        check("API   /api/stats has 'version' field",   "version"       in data)
+        check("API   /api/stats has frozen 'version' V1.1", data.get("version") == "V1.1")
+        check("API   /api/stats has SemVer 'semver'",
+              re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", str(data.get("semver", ""))) is not None)
         check("API   /api/stats has 'session_count'",   "session_count" in data)
         check("API   /api/stats has 'running_app'",    "running_app"   in data)
         check("API   /api/stats has 'firmware' as NN.NN",

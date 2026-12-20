@@ -46,7 +46,11 @@ export const App = () => {
       const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 2500);
       try {
         const data = await api.stats(controller.signal);
-        if (!stopped) { setStats(data); setOnline(true); }
+        if (!stopped) {
+          setStats(data);
+          setOnline(true);
+          if (data.semver) document.title = `VoidShell ${data.semver}`;
+        }
       } catch (e: unknown) {
         if (stopped) return;
         if ((e as Error).name === 'AbortError') {
@@ -139,7 +143,7 @@ export const App = () => {
           </div>
         </div>
       )}
-      <Navigation tab={tab} setTab={setTab} onAction={handleAction} version={stats.version || APP_VERSION} />
+      <Navigation tab={tab} setTab={setTab} onAction={handleAction} version={stats.semver || stats.version || APP_VERSION} />
       <main className="flex-1 overflow-y-auto p-4 md:p-8 w-full md:ml-20"
         style={{ paddingBottom: 'max(96px, calc(72px + env(safe-area-inset-bottom)))' }}>
         <div className="md:hidden flex justify-between items-center mb-6">

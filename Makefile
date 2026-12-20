@@ -8,7 +8,7 @@ SRCDIR   := src
 BUILDDIR := build
 
 # Flags
-# Release builds pass VOIDSHELL_SEMVER (for example 1.1.1-nefarius.6, from the tag); empty keeps the default in types.h.
+# Release builds pass VOIDSHELL_SEMVER (for example 1.2.0, from the tag); empty keeps the default in types.h.
 SEMVER_FLAG := $(if $(VOIDSHELL_SEMVER),-DVOIDSHELL_SEMVER='"$(VOIDSHELL_SEMVER)"')
 
 CFLAGS  := $(SEMVER_FLAG) -O2 -Wall -Wextra -Werror -Wno-unused-function -D_BSD_SOURCE -std=gnu11 \

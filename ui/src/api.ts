@@ -1,6 +1,7 @@
 const API_BASE = '';
 export const PKG_PORT = 9200;
 export const PKG_HOST = `http://${window.location.hostname}:${PKG_PORT}`;
+/** Frozen legacy API version. Display prefers stats.semver. */
 export const APP_VERSION = 'V1.1';
 
 async function request(input: string, init?: RequestInit): Promise<Response> {
@@ -20,7 +21,10 @@ export interface Stats {
   ps5: number;
   ps4: number;
   session_count: number;
+  /** Frozen legacy field. Prefer semver for display. */
   version: string;
+  /** Canonical public SemVer. Absent on older or upstream builds. */
+  semver?: string;
   sys_uptime: string;
 }
 

@@ -55,7 +55,7 @@ jobs:
       # Pinned SDK and bun versions live in the Dockerfile.
       - name: Build with Docker
         run: |
-          # A tag such as v1.1.1-nefarius.6 reports 1.1.1-nefarius.6 as "semver"; other builds keep the default in types.h.
+          # A tag such as v1.2.0 reports 1.2.0 as "semver"; other builds keep the default in types.h.
           SEMVER=""
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             SEMVER="${GITHUB_REF_NAME#v}"
@@ -90,10 +90,10 @@ jobs:
           fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, '-rc.') }}
           body: |
-            Fork build of [amilarajans/voidshell](https://github.com/amilarajans/voidshell) V1.1.
+            Fork build of [amilarajans/voidshell](https://github.com/amilarajans/voidshell).
 
-            This release keeps `"version":"V1.1"` and reports the tag as `semver`. The dashboard is a
-            single HTML file with compiled CSS. PKG uploads listen on port 9200. Built reproducibly
-            with the Dockerfile (ps5-payload-sdk v0.45).
+            `"semver"` is the canonical release version. `"version":"V1.1"` is frozen and deprecated
+            for compatibility. The dashboard is a single HTML file with compiled CSS. PKG uploads
+            listen on port 9200. Built reproducibly with the Dockerfile (ps5-payload-sdk v0.45).
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1116,9 +1116,13 @@ void handle_client(int sock)
         strbuf_appendf(&sb, "\",\"paused\":%s,\"ip\":\"", g_paused ? "true" : "false");
         strbuf_append_json_escaped(&sb, g_ip_address);
         strbuf_appendf(&sb,
-                       "\",\"fan_active\":%s,\"fan_target\":%d,\"session_count\":%d,\"version\":\"%s\",\"firmware\":\"%s\"}",
+                       "\",\"fan_active\":%s,\"fan_target\":%d,\"session_count\":%d,\"version\":\"%s\",\"semver\":\"",
                        g_fan_enabled ? "true" : "false", g_fan_target_temp, g_session_count,
-                       VOIDSHELL_VERSION, firmware);
+                       VOIDSHELL_VERSION);
+        strbuf_append_json_escaped(&sb, VOIDSHELL_SEMVER);
+        strbuf_append(&sb, "\",\"firmware\":\"");
+        strbuf_append_json_escaped(&sb, firmware);
+        strbuf_append(&sb, "\"}");
         send_http_response(sock, 200, "application/json", json, (long)sb.len, 1, 0);
         goto done;
     }

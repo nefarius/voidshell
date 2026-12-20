@@ -16,7 +16,7 @@ docker buildx build --output type=local,dest=dist .
 - `index.html`, the dashboard with compiled Tailwind and the Preact bundle inlined
 - `SHA256SUMS`
 
-On a tag push, CI sets `VOIDSHELL_SEMVER` from the tag (`vMAJOR.MINOR.PATCH[-prerelease]`) and publishes the three files as a GitHub release. A tag containing `-rc.` is marked as a prerelease. Untagged builds keep the default SemVer in `src/types.h`. `"version"` stays `V1.1`.
+On a tag push, CI sets `VOIDSHELL_SEMVER` from the tag (`vMAJOR.MINOR.PATCH[-prerelease]`, for example `v1.2.0`) and publishes the three files as a GitHub release. A tag containing `-rc.` is marked as a prerelease. Untagged builds keep the default SemVer in `src/types.h`. `"version"` stays frozen at `V1.1`. Increment the default SemVer in `src/types.h` and `ui/package.json` with every public release.
 
 The image downloads [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) `v0.45` and checks `SDK_SHA256` before unpacking it to `/opt/ps5-payload-sdk`. The ELF stage is Ubuntu 24.04 with `clang-18` and `lld-18`. The UI stage is `oven/bun` and fails the build if `cdn.tailwindcss.com` remains in `index.html`.
 

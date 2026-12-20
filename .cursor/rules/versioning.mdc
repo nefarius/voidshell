@@ -1,0 +1,12 @@
+---
+description: Freeze the legacy VoidShell version field and increment SemVer on every public release
+alwaysApply: true
+---
+
+# Versioning
+
+- `VOIDSHELL_VERSION` and the JSON `"version"` field are frozen at `"V1.1"` and deprecated. Never bump, repurpose, or delete them. Older consumers may require `"version"` to be present.
+- `VOIDSHELL_SEMVER` and the JSON `"semver"` field are the canonical public version. Use SemVer 2.0 (`MAJOR.MINOR.PATCH`, optional `-rc.N` prerelease), starting at `1.2.0`.
+- Increment `VOIDSHELL_SEMVER` on every public release tag. Keep `src/types.h` and `ui/package.json` in sync. Release builds override the C default from the tag (`v1.2.0` reports `1.2.0`).
+- `GET /api/version` and `GET /api/stats` both report the frozen `"version"` and the current `"semver"`.
+- Any new version-displaying UI, log, notification, or endpoint field uses `VOIDSHELL_SEMVER` / `semver`.
