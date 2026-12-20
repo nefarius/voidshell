@@ -26,6 +26,7 @@
 #include "sentinel.h"
 #include "webserver.h"
 #include "image_mount.h"
+#include "instance.h"
 #include "ps5_sdk.h"
 
 #include <stdio.h>
@@ -36,6 +37,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -162,12 +164,32 @@ int init_work_dirs(void)
 /* ---- write_pid_file ---- */
 void write_pid_file(void)
 {
-    FILE *fp = fopen("/data/voidshell/voidshell.pid", "w");
-    if (fp) {
-        fprintf(fp, "%d\n", getpid());
-        fclose(fp);
-    }
+    if (pidfile_write(VOIDSHELL_PID_PATH, (int)getpid()) != 0)
+        log_startup("Could not write %s", VOIDSHELL_PID_PATH);
     log_startup("Process Init (PID: %d)", getpid());
+}
+
+static int instance_list_procs(instance_process_cb cb, void *ctx)
+{
+    return list_processes((process_cb)cb, ctx);
+}
+
+static int instance_kill(int pid, int sig)
+{
+    return kill((pid_t)pid, sig);
+}
+
+static void instance_sleep_ms(int ms)
+{
+    if (ms > 0)
+        usleep((useconds_t)ms * 1000);
+}
+
+static void name_this_process(void)
+{
+#ifdef SYS_thr_set_name
+    syscall(SYS_thr_set_name, -1, VOIDSHELL_PROC_NAME);
+#endif
 }
 
 /* ---- init_mutexes ---- */
@@ -355,7 +377,7 @@ static void *thread_image_scan_loop(void *arg)
  *   3. Date expiry check          -- beta gate, patched out in analyzed binary
  *   4. init_kernel_offsets()      -- firmware detection + kstuff init
  *   5. load_config()              -- parse /data/voidshell/config.ini
- *   6. Write PID to /data/voidshell/voidshell.pid
+ *   6. Stop any running VoidShell, bind port 7007, then write the PID file
  *   7. Initialize mutexes: g_lib_mutex, g_sentinel_mutex, g_stats_mutex
  *   8. Auto-detect local IP via UDP socket to 8.8.8.8:53 + getsockname
  *   9. Spawn thread_web_server    -- port 7007 (if g_enable_web_server)
@@ -399,7 +421,21 @@ int main(void)
     /* --- 5. Load configuration --- */
     load_config();
 
-    /* --- 6. Write PID file --- */
+    /* --- 6. Replace a running copy, bind port 7007, then write the PID file --- */
+    if (instance_terminate_existing(VOIDSHELL_PID_PATH, VOIDSHELL_PROC_NAME,
+                                    (int)getpid(), instance_list_procs, instance_kill,
+                                    instance_sleep_ms) != 0) {
+        log_startup("Could not stop a running VoidShell instance.");
+        return 1;
+    }
+
+    if (g_enable_web_server && webserver_bind() != 0) {
+        log_startup("REST: bind port %d failed (%s). Another copy may still hold the port.",
+                    WEBSERVER_PORT, strerror(errno));
+        return 1;
+    }
+
+    name_this_process();
     write_pid_file();
 
     /* --- 7. Initialize mutexes --- */
@@ -519,6 +555,6 @@ int main(void)
     if (g_enable_web_server)
         pthread_join(g_tid_webserver, NULL);
     image_mount_shutdown();
-    unlink("/data/voidshell/voidshell.pid");
+    pidfile_remove_if_owned(VOIDSHELL_PID_PATH, (int)getpid());
     return 0;
 }

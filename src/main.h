@@ -4,7 +4,7 @@
 
 /* Startup helpers */
 int   init_work_dirs(void);     /* ensure /data/voidshell directory tree exists */
-void  write_pid_file(void);     /* write PID to /data/voidshell/voidshell.pid   */
+void  write_pid_file(void);     /* write PID to /data/voidshell/voidshell.pid after bind */
 void  init_mutexes(void);       /* initialise all pthread mutexes               */
 void  detect_local_ip(void);    /* auto-detect local IP via UDP connect trick   */
 

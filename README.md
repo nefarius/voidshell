@@ -22,6 +22,7 @@ On top of upstream V1.1:
 - PKG uploads listen on port 9200. Payload inject talks to elfldr on port 9021.
 - The dashboard is a single HTML file with Tailwind compiled in. There is no CDN dependency.
 - Releases use standard SemVer tags from `v1.2.0` (`v1.2.0`, `v1.2.1`, `v2.0.0`; `-rc.N` for prereleases). Earlier fork tags used `v1.1.1-nefarius.N`. The supported build is the container.
+- A new `voidshell.elf` stops a running copy, binds port 7007, then writes `/data/voidshell/voidshell.pid`. A copy that cannot bind the port exits without replacing that file.
 
 ## Support scope
 

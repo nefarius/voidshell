@@ -1476,6 +1476,50 @@ done:
 }
 
 /* ============================================================
+ * webserver_bind
+ * ============================================================
+ * Bind and listen on WEBSERVER_PORT before the PID file is written, so a
+ * second copy that cannot take the port never overwrites the running pid.
+ */
+int webserver_bind(void)
+{
+    int            server_fd;
+    int            opt = 1;
+    struct sockaddr_in addr;
+
+    pthread_mutex_lock(&g_web_mutex);
+    if (g_web_listen_fd >= 0) {
+        pthread_mutex_unlock(&g_web_mutex);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_web_mutex);
+
+    server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_fd < 0)
+        return -1;
+
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_port        = htons(WEBSERVER_PORT);
+    addr.sin_addr.s_addr = INADDR_ANY;
+
+    if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0
+        || listen(server_fd, 10) < 0) {
+        int saved = errno;
+        close(server_fd);
+        errno = saved;
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_web_mutex);
+    g_web_listen_fd = server_fd;
+    pthread_mutex_unlock(&g_web_mutex);
+    return 0;
+}
+
+/* ============================================================
  * thread_web_server  (addr 0x108380)
  * ============================================================
  * Single-threaded HTTP server on port 7007.
@@ -1485,30 +1529,25 @@ void *thread_web_server(void *arg)
 {
     int            server_fd;
     int            client_fd;
-    int            opt = 1;
-    struct sockaddr_in addr;
     fd_set         rfds;
     struct timeval tv;
     int            rc;
 
     (void)arg;
 
-    server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd < 0) return NULL;
-
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family      = AF_INET;
-    addr.sin_port        = htons(WEBSERVER_PORT);
-    addr.sin_addr.s_addr = INADDR_ANY;
-
-    if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) goto done;
-    if (listen(server_fd, 10) < 0) goto done;
-
     pthread_mutex_lock(&g_web_mutex);
-    g_web_listen_fd = server_fd;
+    server_fd = g_web_listen_fd;
     pthread_mutex_unlock(&g_web_mutex);
+
+    if (server_fd < 0) {
+        if (webserver_bind() != 0)
+            return NULL;
+        pthread_mutex_lock(&g_web_mutex);
+        server_fd = g_web_listen_fd;
+        pthread_mutex_unlock(&g_web_mutex);
+        if (server_fd < 0)
+            return NULL;
+    }
 
     while (atomic_load(&g_running) && !g_web_stop) {
         FD_ZERO(&rfds);
@@ -1524,7 +1563,6 @@ void *thread_web_server(void *arg)
             handle_client(client_fd);
     }
 
-done:
     pthread_mutex_lock(&g_web_mutex);
     if (g_web_listen_fd == server_fd)
         g_web_listen_fd = -1;

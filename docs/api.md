@@ -47,7 +47,7 @@ PS5LM.Companion uses `/api/version`, `/api/stats`, `/api/library`, `POST /api/la
 
 ## Files
 
-- PID: `/data/voidshell/voidshell.pid`
+- PID: `/data/voidshell/voidshell.pid` (written only after port 7007 is bound; a replacement copy stops the previous instance first)
 - Config: `/data/voidshell/config.ini`
 - Dashboard: `/data/voidshell/www/index.html`
 - Logs: `/data/voidshell/logs/debug.log`

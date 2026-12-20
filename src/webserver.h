@@ -6,6 +6,9 @@
 void *thread_web_server(void *arg);
 void *thread_pkg_server(void *arg);
 
+/* Bind and listen on WEBSERVER_PORT. Returns 0, or -1 with errno set. */
+int webserver_bind(void);
+
 /* Called by sentinel / stats monitor to restart the web server */
 void restart_webserver(void);
 
