@@ -13,6 +13,7 @@
 #include "image_mount.h"
 #include "types.h"
 #include "logging.h"
+#include "utils.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -809,14 +810,20 @@ int image_mount_list_json(char *buf, int bufsz)
         if (!image_cache[k].valid) continue;
         if (off >= bufsz)
             break;
-        off += snprintf(buf + off, (size_t)(bufsz - off),
-            "%s{\"path\":\"%s\",\"mount_point\":\"%s\","
-            "\"backend\":\"%s\",\"unit\":%d}",
-            first ? "" : ",",
-            image_cache[k].path,
-            image_cache[k].mount_point,
-            image_cache[k].backend == ATTACH_BACKEND_LVD ? "lvd" : "md",
-            image_cache[k].unit_id);
+        {
+            char esc_path[2048];
+            char esc_mount[2048];
+            json_escape(esc_path, image_cache[k].path, sizeof(esc_path));
+            json_escape(esc_mount, image_cache[k].mount_point, sizeof(esc_mount));
+            off += snprintf(buf + off, (size_t)(bufsz - off),
+                "%s{\"path\":\"%s\",\"mount_point\":\"%s\","
+                "\"backend\":\"%s\",\"unit\":%d}",
+                first ? "" : ",",
+                esc_path,
+                esc_mount,
+                image_cache[k].backend == ATTACH_BACKEND_LVD ? "lvd" : "md",
+                image_cache[k].unit_id);
+        }
         first = false;
         if (off >= bufsz) {
             off = bufsz - 1;

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 
 /* ============================================================
  * VoidShell — Shared Types and Globals
@@ -122,7 +123,7 @@ extern char g_custom_paths[MAX_CUSTOM_PATHS][0x400];
 /* ----------------------------------------------------------
  * Runtime state globals
  * ---------------------------------------------------------- */
-extern volatile int  g_running;       /* main loop guard (1 = run)          */
+extern _Atomic int   g_running;       /* main loop guard (1 = run)          */
 extern volatile char g_paused;        /* scanner paused flag                */
 extern volatile char g_cmd_rescan;    /* command: trigger rescan            */
 extern char          g_cmd_launch_id[0x20]; /* command: title ID to launch  */
@@ -136,6 +137,8 @@ extern pthread_mutex_t g_lib_mutex;
 extern pthread_mutex_t g_stats_mutex;
 extern pthread_mutex_t g_config_mutex;
 extern pthread_mutex_t g_session_mutex;
+extern pthread_mutex_t g_cmd_mutex;
+extern pthread_mutex_t g_pkg_mutex;
 
 /* ----------------------------------------------------------
  * Sentinel state (protected by g_sentinel_mutex)

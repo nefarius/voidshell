@@ -25,8 +25,11 @@ void handle_pkg_upload_optimized(int sock, char *request, int request_len);
 void scan_pkgs_to_json(void);
 void pkg_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
-/* Payload injection (send ELF to localhost:15651) */
+/* Payload injection (send ELF to localhost:9021) */
 int send_payload(const char *filename);
+
+/* Stop the REST listener so restart_webserver() can join the thread. */
+void webserver_request_stop(void);
 
 /* Library scan */
 void scan_all_paths(void);
