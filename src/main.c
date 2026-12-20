@@ -509,17 +509,17 @@ int main(void)
         pthread_mutex_unlock(&g_cmd_mutex);
 
         if (launch_id[0] != '\0') {
-            int foreground_user_id = 0;
-            sceUserServiceGetForegroundUser(&foreground_user_id);
-            struct {
-                unsigned int size;
-                unsigned int user_id;
-                char         reserved[0x18];
-            } launch_params;
-            memset(&launch_params, 0, sizeof(launch_params));
-            launch_params.size    = 0x20;
-            launch_params.user_id = (unsigned int)foreground_user_id;
-            sceSystemServiceLaunchApp(launch_id, NULL, &launch_params);
+            int foreground_user_id = -1;
+            int user_rc = sceUserServiceGetForegroundUser(&foreground_user_id);
+            if (user_rc < 0 || foreground_user_id == -1) {
+                log_debug("LAUNCH: no foreground user for %s (rc=0x%x)",
+                          launch_id, user_rc);
+            } else {
+                int rc = launch_app_ps5(launch_id, (unsigned int)foreground_user_id);
+                if (rc < 0)
+                    log_debug("LAUNCH: sceSystemServiceLaunchApp(%s) failed (rc=0x%x)",
+                              launch_id, rc);
+            }
         }
 
         if (!g_paused) {

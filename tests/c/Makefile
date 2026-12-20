@@ -14,6 +14,7 @@ SRCS := \
     $(ROOT)/src/config.c \
     $(ROOT)/src/globals.c \
     $(ROOT)/src/instance.c \
+    $(ROOT)/src/launch.c \
     stubs.c \
     test_voidshell.c
 

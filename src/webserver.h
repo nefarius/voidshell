@@ -38,7 +38,11 @@ void webserver_request_stop(void);
 void scan_all_paths(void);
 void process_path(const char *dir_path);
 void refresh_library(void);
-void execute_launch(const char *title_id);
+
+/* Launch title_id for user_id via sceSystemServiceLaunchApp. Serialized so an
+ * async main-loop launch and a wait=1 worker cannot call the SDK together.
+ * Returns the SDK result (app id when >= 0). */
+int launch_app_ps5(const char *title_id, unsigned int user_id);
 
 /* PKG server globals */
 extern char  g_pkg_status_log[0x400];

@@ -47,6 +47,7 @@ SRCS := \
     sentinel.c    \
     webserver.c   \
     http_util.c   \
+    launch.c      \
     image_mount.c \
     instance.c    \
     sqlite3.c
