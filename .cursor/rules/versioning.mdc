@@ -1,0 +1,13 @@
+---
+description: Freeze the legacy VoidShell version field and stamp SemVer from Git v* tags
+alwaysApply: true
+---
+
+# Versioning
+
+- `VOIDSHELL_VERSION` and the JSON `"version"` field are frozen at `"V1.1"` and deprecated. Never bump, repurpose, or delete them. Older consumers may require `"version"` to be present.
+- `VOIDSHELL_SEMVER` and the JSON `"semver"` field are the canonical public version. Git `vX.Y.Z` tags (with optional `-rc.N` prerelease, starting at `v1.2.0`) are the single source of truth.
+- Never commit manual release version bumps to `src/types.h` or `ui/package.json`. Keep `src/types.h`'s fallback at `"0.0.0-dev"` and `ui/package.json` at `"0.0.0"` so unstamped builds never impersonate a release.
+- `scripts/resolve-version.sh` stamps `VOIDSHELL_SEMVER` from Git tags (MinVer-style: `v1.2.0` -> `1.2.0`; 3 commits past `v1.2.0` -> `1.2.1-alpha.0.3`; 2 commits past `v1.2.0-rc.1` -> `1.2.0-rc.1.2`; no Git metadata -> `0.0.0-dev`).
+- `GET /api/version` and `GET /api/stats` both report the frozen `"version"` and the stamped `"semver"`.
+- Any new version-displaying UI, log, notification, or endpoint field uses `VOIDSHELL_SEMVER` / `semver`.

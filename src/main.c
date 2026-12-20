@@ -434,7 +434,7 @@ int main(void)
 
     /* --- 12. Startup notification --- */
     notify_system("VoidShell %s Loaded\n%s\nhttp://%s:%d",
-                  VOIDSHELL_VERSION, "VoidWhisper",
+                  VOIDSHELL_SEMVER, "VoidWhisper",
                   g_ip_address, WEBSERVER_PORT);
 
     /* --- 14. Initial scan of all paths --- */

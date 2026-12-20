@@ -8,8 +8,8 @@ VoidShell listens on two ports. Neither has authentication. Keep them on a trust
 |---|---|---|
 | GET | `/` , `/index.html` | Dashboard |
 | GET | `/assets/icon?id=` , `/assets/pic?id=` | Title art. Missing `id` is HTTP 400 |
-| GET | `/api/version` | `{"version":"V1.1","semver":"..."}`. `version` stays `V1.1`. `semver` is absent on upstream |
-| GET | `/api/stats` | Temps, uptime, `active_game`, `running_app`, counts, `firmware` |
+| GET | `/api/version` | `{"version":"V1.1","semver":"..."}`. `version` is frozen and deprecated at `V1.1`. `semver` is the canonical public version. `semver` is absent on upstream |
+| GET | `/api/stats` | Temps, uptime, `active_game`, `running_app`, counts, frozen `version`, `semver`, `firmware` |
 | GET | `/api/library` | `{"games":[{"id","name","type","version","region","exists"}]}` |
 | GET | `/api/payloads` | `{"files":[{"name","enabled","delay"}]}` for `.elf` and `.bin` files in `/data/voidshell/payloads/` |
 | GET | `/api/session` | `{"count":N,"installed":["TITLEID"]}` for titles installed this boot |

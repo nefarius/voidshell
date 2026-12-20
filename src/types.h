@@ -9,17 +9,22 @@
 /* ============================================================
  * VoidShell — Shared Types and Globals
  * Binary:  voidshell.elf  (x86-64, FreeBSD/PS5)
- * Version: V1.1
+ * Version: frozen legacy "V1.1"; public version is VOIDSHELL_SEMVER
  * Author:  VoidWhisper
  * ============================================================ */
 
+/* Frozen and deprecated. GET /api/version and GET /api/stats keep "version":"V1.1"
+ * so older consumers that require the field keep working. Never bump, repurpose, or
+ * delete this string. Display and release identity use VOIDSHELL_SEMVER. */
 #define VOIDSHELL_VERSION  "V1.1"
 
-/* Full SemVer of this fork build, reported as "semver" by GET /api/version (upstream has no such field,
- * which is how clients tell the fork apart while "version" stays V1.1). The release build overrides it with
- * -DVOIDSHELL_SEMVER from the tag (see the Makefile and Dockerfile). */
+/* Canonical public SemVer of this build, reported as "semver" by GET /api/version
+ * and GET /api/stats (upstream has no such field). Release and CI builds stamp it
+ * from Git v* tags via -DVOIDSHELL_SEMVER (scripts/resolve-version.sh, Makefile,
+ * and Dockerfile). Keep the fallback as a non-release sentinel so unstamped builds
+ * never impersonate a release. */
 #ifndef VOIDSHELL_SEMVER
-#define VOIDSHELL_SEMVER   "1.1.1-nefarius.6"
+#define VOIDSHELL_SEMVER   "0.0.0-dev"
 #endif
 
 /* ----------------------------------------------------------

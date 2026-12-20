@@ -17,11 +17,11 @@ PS5 homebrew daemon for a jailbroken console. It serves a dashboard on port 7007
 On top of upstream V1.1:
 
 - Runtime resolve of `sceAppInstUtilAppInstallTitleDir`, so a missing export does not stop the payload from starting.
-- `GET /api/stats` reports `running_app` and `firmware`. `GET /api/version` keeps `"version":"V1.1"` and adds this fork's SemVer as `semver`.
+- `GET /api/stats` reports `running_app`, `firmware`, and `semver`. `GET /api/version` keeps the frozen, deprecated `"version":"V1.1"` and reports the public SemVer as `semver`.
 - `GET /api/processes` and `POST /api/kill` (pid as plain text, `X-VoidShell-Request: 1`).
 - PKG uploads listen on port 9200. Payload inject talks to elfldr on port 9021.
 - The dashboard is a single HTML file with Tailwind compiled in. There is no CDN dependency.
-- Releases are tagged `v<upstream>-nefarius.N`. The supported build is the container.
+- Releases use standard SemVer tags from `v1.2.0` (`v1.2.0`, `v1.2.1`, `v2.0.0`; `-rc.N` for prereleases). Earlier fork tags used `v1.1.1-nefarius.N`. The supported build is the container.
 
 ## Support scope
 

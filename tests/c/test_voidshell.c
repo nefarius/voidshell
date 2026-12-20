@@ -20,6 +20,13 @@ static int g_fails;
     else { printf("  [FAIL] %s\n", name); g_fails++; } \
 } while (0)
 
+static void test_version(void)
+{
+    CHECK(strcmp(VOIDSHELL_VERSION, "V1.1") == 0, "legacy version stays frozen at V1.1");
+    CHECK(VOIDSHELL_SEMVER[0] != '\0' && strcmp(VOIDSHELL_SEMVER, VOIDSHELL_VERSION) != 0,
+          "canonical SemVer is present and distinct from the frozen version");
+}
+
 static void test_utils(void)
 {
     char out[16];
@@ -188,6 +195,7 @@ static void test_logging(void)
 int main(void)
 {
     printf("VoidShell host tests\n");
+    test_version();
     test_utils();
     test_strbuf();
     test_http_parse();

@@ -6,7 +6,7 @@ globs: src/**/*.{c,h}
 
 # C daemon safety
 
-- Keep `GET /api/version` `"version":"V1.1"` plus `semver`. Keep the Companion endpoints and `/data/voidshell/voidshell.pid`.
+- Keep `GET /api/version` and `GET /api/stats` `"version":"V1.1"` (frozen, deprecated) plus `semver`. Keep the Companion endpoints and `/data/voidshell/voidshell.pid`. Display `VOIDSHELL_SEMVER`, not `VOIDSHELL_VERSION`.
 - Use typed structs for library and path-cache entries. Do not restore recovered byte strides.
 - HTTP replies go through `send_all` / `send_http_response`. JSON strings go through `strbuf_append_json_escaped`.
 - Reject `..`, `/`, and NUL in upload and payload filenames. `/delete` stays inside known PKG scan directories.

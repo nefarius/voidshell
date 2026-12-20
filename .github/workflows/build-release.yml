@@ -48,6 +48,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -55,17 +57,9 @@ jobs:
       # Pinned SDK and bun versions live in the Dockerfile.
       - name: Build with Docker
         run: |
-          # A tag such as v1.1.1-nefarius.6 reports 1.1.1-nefarius.6 as "semver"; other builds keep the default in types.h.
-          SEMVER=""
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            SEMVER="${GITHUB_REF_NAME#v}"
-            # SemVer 2.0 (no build metadata); the value is compiled into a C string and a 128-byte JSON buffer.
-            SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
-            if (( ${#SEMVER} > 97 )) || ! [[ "${SEMVER}" =~ ${SEMVER_RE} ]]; then
-              echo "::error::Tag '${GITHUB_REF_NAME}' is not a release SemVer tag (vMAJOR.MINOR.PATCH[-prerelease], at most 97 characters after the v)."
-              exit 1
-            fi
-          fi
+          # Git v* tags are the single source of truth (e.g. v1.2.0 -> 1.2.0; untagged commits -> MinVer-style dev SemVer).
+          SEMVER="$(./scripts/resolve-version.sh)"
+          echo "Resolved VOIDSHELL_SEMVER=${SEMVER}"
           docker buildx build --build-arg VOIDSHELL_SEMVER="${SEMVER}" --output type=local,dest=dist .
           ls -lh dist/
           cat dist/SHA256SUMS
@@ -90,10 +84,10 @@ jobs:
           fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, '-rc.') }}
           body: |
-            Fork build of [amilarajans/voidshell](https://github.com/amilarajans/voidshell) V1.1.
+            Fork build of [amilarajans/voidshell](https://github.com/amilarajans/voidshell).
 
-            This release keeps `"version":"V1.1"` and reports the tag as `semver`. The dashboard is a
-            single HTML file with compiled CSS. PKG uploads listen on port 9200. Built reproducibly
-            with the Dockerfile (ps5-payload-sdk v0.45).
+            `"semver"` is the canonical release version. `"version":"V1.1"` is frozen and deprecated
+            for compatibility. The dashboard is a single HTML file with compiled CSS. PKG uploads
+            listen on port 9200. Built reproducibly with the Dockerfile (ps5-payload-sdk v0.45).
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
