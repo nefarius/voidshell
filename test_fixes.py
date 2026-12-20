@@ -151,7 +151,7 @@ def test_static_html() -> None:
     check('IMP5  Carousel sort is stable', 'Math.random' not in dash)
     check('IMP6  Settings save reports failures', '.catch(() => showToast(\'Save Failed\'))' in settings)
     check('UI  Settings CustomPaths textarea is controlled',
-          'value={getRawListString(\'CustomPaths\')}' in settings and 'onInput=' in settings)
+          'value={customPathsText}' in settings and 'onInput=' in settings)
     check('UI  folder picker uses webkitdirectory', 'webkitdirectory' in pkg)
     check('UI  INI parser keeps repeated keys', 'Array.isArray(existing)' in utils)
     check('UI  fetch helper throws on HTTP errors', 'if (!r.ok)' in api)

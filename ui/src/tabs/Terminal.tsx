@@ -17,7 +17,7 @@ export const Terminal = ({ showToast }: { showToast: (m: string) => void }) => {
         if (autoScroll && logRef.current && txt.length !== prevLenRef.current)
           logRef.current.scrollTop = logRef.current.scrollHeight;
         prevLenRef.current = txt.length;
-      }).catch(() => setLogs('Failed to load logs.'));
+      }).catch(() => setLogs(prev => prev === 'Loading...' ? 'Failed to load logs.' : prev));
     };
     load();
     const poll = setInterval(load, 2000);

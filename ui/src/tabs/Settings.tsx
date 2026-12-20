@@ -103,7 +103,7 @@ const ListEditor = ({ label, section, data, onChange, library, type = 'list' }: 
               <div className="text-sm text-gray-700 dark:text-gray-300 truncate">{getName(key)}</div>
             </div>
             <div className="flex items-center gap-3">
-              {type === 'map' && <span className="text-xs font-mono text-neon-yellow">{iniString(data, key)}ms</span>}
+              {type === 'map' && <span className="text-xs font-mono text-amber-700 dark:text-neon-yellow">{iniString(data, key)}ms</span>}
               <button onClick={() => removeItem(key)} className="text-gray-400 hover:text-red-400 transition-colors"><Trash2 size={16} /></button>
             </div>
           </div>
@@ -120,13 +120,16 @@ export const Settings = ({ showToast, library }: { showToast: (m: string) => voi
     Settings: {}, FanControl: {}, Sentinel: {}, SentinelWhitelist: {}, SentinelGames: {}, CustomPaths: {}, Blacklist: {}
   });
   const [loading, setLoading] = useState(true);
+  const [customPathsText, setCustomPathsText] = useState('');
 
   useEffect(() => {
     api.configRaw().then(t => {
       const parsed = parseINI(t);
       ['Settings', 'FanControl', 'Sentinel', 'SentinelWhitelist', 'SentinelGames', 'CustomPaths', 'Blacklist']
         .forEach(s => { if (!parsed[s]) parsed[s] = {}; });
-      setConfig(parsed); setLoading(false);
+      setConfig(parsed);
+      setCustomPathsText(Object.keys(parsed.CustomPaths || {}).join('\n'));
+      setLoading(false);
     }).catch(() => { showToast('Failed to load configuration'); setLoading(false); });
   }, []);
 
@@ -134,13 +137,16 @@ export const Settings = ({ showToast, library }: { showToast: (m: string) => voi
     setConfig(prev => ({ ...prev, [section]: { ...prev[section], [key]: value } }));
   const updateListSection = (section: string, newData: IniSection) =>
     setConfig(prev => ({ ...prev, [section]: newData }));
-  const updateRawList = (section: string, value: string) => {
+  const pathsFromText = (value: string) => {
     const newSection: IniSection = {};
     value.split('\n').filter(l => l.trim()).forEach(l => { newSection[l.trim()] = ''; });
-    setConfig(prev => ({ ...prev, [section]: newSection }));
+    return newSection;
   };
-  const getRawListString = (section: string) => Object.keys(config[section] || {}).join('\n');
-  const save = () => api.saveIni(stringifyINI(config)).then(() => showToast('Configuration Saved')).catch(() => showToast('Save Failed'));
+  const save = () => {
+    const next = { ...config, CustomPaths: pathsFromText(customPathsText) };
+    setConfig(next);
+    api.saveIni(stringifyINI(next)).then(() => showToast('Configuration Saved')).catch(() => showToast('Save Failed'));
+  };
 
   if (loading) return <div className="p-10 text-center"><Skeleton className="h-96 w-full" /></div>;
 
@@ -210,8 +216,8 @@ export const Settings = ({ showToast, library }: { showToast: (m: string) => voi
           <ListEditor label="Blacklist (Hidden Games)" section="Blacklist" data={config.Blacklist || {}} onChange={updateListSection} library={library || []} type="list" />
           <div className="space-y-2">
             <span className="font-bold text-gray-500 dark:text-gray-400 text-xs uppercase ml-1">Custom Scan Paths (One per line)</span>
-            <textarea value={getRawListString('CustomPaths')}
-              onInput={e => updateRawList('CustomPaths', (e.target as HTMLTextAreaElement).value)}
+            <textarea value={customPathsText}
+              onInput={e => setCustomPathsText((e.target as HTMLTextAreaElement).value)}
               placeholder="/mnt/usb0/games..."
               className="w-full bg-gray-100 dark:bg-void-800 font-mono text-xs text-gray-700 dark:text-gray-300 p-4 rounded-xl border border-gray-300 dark:border-white/10 focus:border-neon-purple focus:outline-none resize-y min-h-[100px]" />
           </div>

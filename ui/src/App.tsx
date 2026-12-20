@@ -42,12 +42,18 @@ export const App = () => {
     const fetchStats = async () => {
       controller.abort();
       controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 2500);
+      let timedOut = false;
+      const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 2500);
       try {
         const data = await api.stats(controller.signal);
         if (!stopped) { setStats(data); setOnline(true); }
       } catch (e: unknown) {
-        if (!stopped && (e as Error).name !== 'AbortError') setOnline(false);
+        if (stopped) return;
+        if ((e as Error).name === 'AbortError') {
+          if (timedOut) setOnline(false);
+          return;
+        }
+        setOnline(false);
       } finally {
         clearTimeout(timeout);
       }
