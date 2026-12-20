@@ -49,10 +49,13 @@ export const PKGManager = ({ showToast, uploading, uploadStats, processUpload }:
     setInstallQueue([]);
     showToast('Installations Started');
   };
-  const installSingle = (path: string) => { haptic(); api.pkg.installExisting(path); showToast('Install Started'); };
+  const installSingle = (path: string) => {
+    haptic();
+    api.pkg.installExisting(path).then(() => showToast('Install Started')).catch(() => showToast('Install Failed'));
+  };
   const deletePkg = (path: string) => {
     haptic();
-    if (confirm('Delete PKG?')) api.pkg.delete(path).then(() => { loadPkgs(); showToast('Package Deleted'); });
+    if (confirm('Delete PKG?')) api.pkg.delete(path).then(() => { loadPkgs(); showToast('Package Deleted'); }).catch(() => showToast('Delete Failed'));
   };
 
   return (
@@ -98,7 +101,8 @@ export const PKGManager = ({ showToast, uploading, uploadStats, processUpload }:
         <button onClick={() => { haptic(); !uploading && folderInputRef.current?.click(); }}
           className={`glass border-2 border-dashed ${uploading ? 'border-neon-purple' : 'border-gray-300 dark:border-white/10 hover:border-neon-purple'} rounded-2xl p-6 text-center cursor-pointer transition-colors`}>
           <input type="file" multiple ref={folderInputRef} className="hidden"
-            onChange={e => processUpload(Array.from((e.target as HTMLInputElement).files || []).filter(f => f.name.endsWith('.pkg')))} />
+            {...{ webkitdirectory: '', directory: '' }}
+            onChange={e => processUpload(Array.from((e.target as HTMLInputElement).files || []).filter(f => f.name.toLowerCase().endsWith('.pkg')))} />
           <FolderPlus size={32} className="mx-auto text-gray-500 mb-2" />
           <h3 className="font-bold text-gray-900 dark:text-white">Select Folder</h3>
           <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">Upload entire folders recursively</p>

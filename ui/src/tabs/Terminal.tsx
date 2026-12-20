@@ -11,14 +11,16 @@ export const Terminal = ({ showToast }: { showToast: (m: string) => void }) => {
   const prevLenRef = useRef(0);
 
   useEffect(() => {
-    const poll = setInterval(() => {
+    const load = () => {
       api.logs().then(txt => {
         setLogs(txt);
         if (autoScroll && logRef.current && txt.length !== prevLenRef.current)
           logRef.current.scrollTop = logRef.current.scrollHeight;
         prevLenRef.current = txt.length;
-      }).catch(() => {});
-    }, 2000);
+      }).catch(() => setLogs(prev => prev === 'Loading...' ? 'Failed to load logs.' : prev));
+    };
+    load();
+    const poll = setInterval(load, 2000);
     return () => clearInterval(poll);
   }, [autoScroll]);
 
@@ -36,7 +38,7 @@ export const Terminal = ({ showToast }: { showToast: (m: string) => void }) => {
           <div className="relative flex-1 md:w-48">
             <Search size={16} className="absolute left-2.5 top-2 text-gray-400" />
             <input type="text" placeholder="Filter logs..." value={filter}
-              onChange={e => setFilter((e.target as HTMLInputElement).value)}
+              onInput={e => setFilter((e.target as HTMLInputElement).value)}
               className="w-full bg-white dark:bg-void-900 border border-gray-200 dark:border-white/10 rounded-lg pl-8 pr-3 py-1.5 text-xs focus:border-neon-purple focus:outline-none text-gray-900 dark:text-white font-mono" />
           </div>
           <button onClick={() => { haptic(); setAutoScroll(v => !v); }}
@@ -44,7 +46,7 @@ export const Terminal = ({ showToast }: { showToast: (m: string) => void }) => {
             title="Auto-scroll">
             <ArrowDownToLine size={16} />
           </button>
-          <button onClick={() => { haptic(); api.clearLogs(); showToast('Logs Cleared'); setLogs(''); }}
+          <button onClick={() => { haptic(); api.clearLogs().then(() => { showToast('Logs Cleared'); setLogs(''); }).catch(() => showToast('Failed to clear logs')); }}
             className="text-xs bg-red-500/20 text-red-400 px-3 py-1.5 rounded-lg font-bold hover:bg-red-500/30 transition-colors">
             Clear
           </button>

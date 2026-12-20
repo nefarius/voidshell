@@ -29,7 +29,8 @@ RUN bun install --frozen-lockfile
 COPY ui/ ./
 RUN bun run build && test -f ../www/index.html \
  && ! grep -q 'unpkg.com/react' ../www/index.html \
- && ! grep -q '@babel/standalone' ../www/index.html
+ && ! grep -q '@babel/standalone' ../www/index.html \
+ && ! grep -q 'cdn.tailwindcss.com' ../www/index.html
 
 FROM ubuntu:24.04 AS dist
 WORKDIR /dist

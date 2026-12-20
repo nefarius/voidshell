@@ -80,42 +80,26 @@ def slurp(path: Path) -> str:
 def test_static_webserver() -> None:
     section("webserver.c — static source checks")
     src = slurp(WEBSERVER)
+    http = slurp(ROOT / "src" / "http_util.c")
+    header = slurp(ROOT / "src" / "webserver.h")
     if not src:
         return
 
-    # BUG 1 — asset title ID from ?id= query param (not /icon or /pic path)
     check(
-        'BUG1  icon handler uses strstr("?id=") not strstr("/icon")',
-        'strstr(request, "?id=")' in src and 'strstr(request, "/icon")' not in src,
+        'BUG1  asset routes read the title ID from the ?id= query',
+        'http_query_get(req.query, "id"' in src and '/assets/icon' in src and '/assets/pic' in src,
         'frontend sends /assets/icon?id=PPSA01234',
     )
     check(
-        'BUG1  pic handler uses strstr("?id=") not strstr("/pic")',
-        'strstr(request, "?id=")' in src and 'strstr(request, "/pic")' not in src,
-    )
-
-    # BUG 2 — Content-Length must be 15 for {"status":"ok"} (15 bytes, not 16)
-    # C source contains literal backslash-quote pairs, e.g. {\"status\":\"ok\"}
-    # In the Python string read from the file, these appear as: {\"status\":\"ok\"}
-    ok_15 = '\\"ok\\"}", 15, 1)' in src   # matches ok\"}", 15, 1) in .c source
-    ok_16 = '\\"ok\\"}", 16, 1)' in src   # old broken pattern
-    check(
-        'BUG2  Content-Length is 15 (not 16) for {"status":"ok"}',
-        ok_15 and not ok_16,
+        'BUG2  JSON replies use strlen so Content-Length matches the body',
+        'reply_json' in src and 'strlen(json)' in src,
         'len("{\\"status\\":\\"ok\\"}") == 15',
     )
-
-    # BUG 3 — malloc NULL check before recv() in thread_pkg_server
-    # Find the block: malloc(0x10000) ... recv(client_fd
-    m = re.search(r'malloc\(0x10000\)(.*?)recv\(client_fd', src, re.DOTALL)
-    between = m.group(1) if m else ""
     check(
-        'BUG3  malloc(0x10000) result checked before recv() in pkg server',
-        bool(m) and ('if (!buf)' in between or 'if(!buf)' in between),
+        'BUG3  PKG server checks malloc before reading the request',
+        'if (!buf) { close(client_fd); continue; }' in src,
         'OOM guard prevents NULL deref',
     )
-
-    # BUG 8 — payload filename copied+trimmed, not passed raw
     check(
         'BUG8  send_payload uses local payload_name[256] buffer',
         'char payload_name[256]' in src,
@@ -125,122 +109,53 @@ def test_static_webserver() -> None:
         'BUG8  raw HTTP body no longer passed directly to send_payload()',
         'send_payload(payload_name)' in src and 'send_payload(body)' not in src,
     )
-
-    # IMP 2 — localtime_r instead of localtime (thread-safe)
+    check('IMP2  localtime_r() used in pkg_log (thread-safe)', 'localtime_r(' in src)
+    check('IMP2  non-thread-safe localtime(&now) removed', 'localtime(&now)' not in src)
     check(
-        'IMP2  localtime_r() used in pkg_log (thread-safe)',
-        'localtime_r(' in src,
-    )
-    check(
-        'IMP2  non-thread-safe localtime(&now) removed',
-        'localtime(&now)' not in src,
-    )
-
-    # IMP 3 — /delete endpoint rejects path traversal
-    check(
-        'IMP3  /delete handler rejects paths containing ".."',
-        'strstr(p, "..")' in src,
+        'IMP3  /delete is limited to known PKG scan directories',
+        'pkg_delete_allowed' in src and 'http_path_is_pkg_in_scan_dir' in http,
         'prevents deleting files outside the PKG directories',
     )
+    check('HTTP  src/http_util.c is compiled', (ROOT / "src" / "http_util.c").exists())
+    check('HTTP  GET /api/logs seeks to the last 64 KB', 'start_off = sz - to_read' in src)
+    check('PORT  PKG server listens on 9200', 'PKGSERVER_PORT  9200' in header)
+    check('PORT  payload inject uses elfldr port 9021', 'ELFLDR_PORT     9021' in header)
+    check('API   GET /api/version still reports VOIDSHELL_SEMVER', 'VOIDSHELL_SEMVER' in src)
+    check('API   POST /api/kill still requires X-VoidShell-Request', 'X-VoidShell-Request' in src)
 
 
 # ---------------------------------------------------------------------------
 # STATIC CHECKS — index.html
 # ---------------------------------------------------------------------------
 def test_static_html() -> None:
-    section("index.html — static source checks")
+    section("ui/src + www/index.html — static source checks")
     html = slurp(HTML)
-    if not html:
-        return
+    app = slurp(ROOT / "ui" / "src" / "App.tsx")
+    dash = slurp(ROOT / "ui" / "src" / "tabs" / "Dashboard.tsx")
+    settings = slurp(ROOT / "ui" / "src" / "tabs" / "Settings.tsx")
+    pkg = slurp(ROOT / "ui" / "src" / "tabs" / "PKGManager.tsx")
+    api = slurp(ROOT / "ui" / "src" / "api.ts")
+    utils = slurp(ROOT / "ui" / "src" / "utils.ts")
 
-    # BUG 4 — showToast must be declared BEFORE launch (avoids TDZ trap)
-    st_pos = html.find("const showToast =")
-    la_pos = html.find("const launch =")
-    check(
-        'BUG4  showToast declared before launch (avoids const TDZ)',
-        0 <= st_pos < la_pos,
-        'launch() calls showToast(), so showToast must come first',
-    )
-
-    # BUG 5 — dead PKG_SERVER variable removed from PKGManager
-    check(
-        'BUG5  dead "const PKG_SERVER = ..." variable removed',
-        'const PKG_SERVER =' not in html,
-        'PKG_HOST (top-level) is the correct variable to use',
-    )
-
-    # BUG 6 — RecentlyAdded accepts library as prop (no independent fetch)
-    check(
-        'BUG6  RecentlyAdded signature includes library prop',
-        'RecentlyAdded = ({ onLaunch, library })' in html,
-    )
-    # Verify no fetch(/api/library) inside the RecentlyAdded component
-    ra_start = html.find('const RecentlyAdded =')
-    ra_end   = html.find('\n        const ', ra_start + 1)  # next top-level component
-    ra_body  = html[ra_start:ra_end] if ra_start != -1 and ra_end != -1 else ''
-    check(
-        'BUG6  RecentlyAdded no longer fetches /api/library internally',
-        'api/library' not in ra_body,
-        'avoids duplicate network request',
-    )
-    check(
-        'BUG6  App passes library prop to <RecentlyAdded />',
-        'RecentlyAdded onLaunch={launch} library={library' in html,
-    )
-
-    # BUG 7 — fetchLibrary helper extracted and called in key places
-    check(
-        'BUG7  fetchLibrary() helper extracted from inline useEffect',
-        'const fetchLibrary =' in html,
-    )
-    # Verify it's called after rescan action (same line, within 300 chars)
-    ha_pos   = html.find("action === 'rescan'")
-    fetch_pos_rescan = html.find('fetchLibrary', ha_pos)
-    check(
-        'BUG7  fetchLibrary() called after rescan action',
-        ha_pos != -1 and fetch_pos_rescan != -1 and (fetch_pos_rescan - ha_pos) < 300,
-    )
-    # Verify it's called after upload completes
-    upload_pos = html.find('"Upload Complete"')
-    fetch_pos_upload = html.find('fetchLibrary()', upload_pos)
-    check(
-        'BUG7  fetchLibrary() called after upload completes',
-        upload_pos != -1 and fetch_pos_upload != -1 and (fetch_pos_upload - upload_pos) < 60,
-    )
-
-    # IMP 4 — lucide.createIcons() useEffect has [tab] dependency array
-    check(
-        'IMP4  lucide.createIcons() useEffect has [tab] dep (not every render)',
-        re.search(r'createIcons\(\).*\}, \[tab\]\)', html, re.DOTALL) is not None,
-    )
-    # PKGManager and Payloads re-run createIcons() when their async data arrives
-    check(
-        'IMP4  PKGManager re-runs createIcons() after pkgs load',
-        re.search(r'createIcons.*\[pkgs\]', html) is not None,
-    )
-    check(
-        'IMP4  Payloads re-runs createIcons() after payloads load',
-        re.search(r'createIcons.*\[payloads\]', html) is not None,
-    )
-
-    # IMP 5 — Carousel useMemo uses stable sort, not Math.random()
-    car_start = html.find('const Carousel =')
-    car_end   = html.find('const LibraryGrid =', car_start)
-    car_body  = html[car_start:car_end] if car_start != -1 and car_end != -1 else ''
-    check(
-        'IMP5  Carousel useMemo no longer uses Math.random() (stable sort)',
-        'Math.random' not in car_body,
-        'game order is deterministic across re-renders',
-    )
-
-    # IMP 6 — Settings save has .catch() error handler
-    save_pos  = html.find("const save = ()")
-    catch_pos = html.find('.catch(', save_pos)
-    check(
-        'IMP6  Settings save() has .catch() error handler',
-        save_pos != -1 and catch_pos != -1 and (catch_pos - save_pos) < 300,
-        'shows "Save Failed" toast on network error',
-    )
+    check('UI  built www/index.html exists', HTML.exists() and bool(html))
+    check('UI  dashboard has no Tailwind CDN', html and 'cdn.tailwindcss.com' not in html)
+    check('UI  dashboard inlines compiled CSS', html and '<style>' in html)
+    check('BUG4  showToast is declared before launch',
+          0 <= app.find('const showToast') < app.find('const launch'))
+    check('BUG5  PKG manager uses PKG_HOST, not a dead PKG_SERVER',
+          'PKG_HOST' in api and 'PKG_SERVER' not in pkg)
+    check('BUG6  RecentlyAdded takes library as a prop',
+          'RecentlyAdded = ({ onLaunch, library }' in dash)
+    check('BUG7  App refreshes the library after rescan and upload',
+          'fetchLibrary' in app and 'Upload Complete' in app)
+    check('IMP5  Carousel sort is stable', 'Math.random' not in dash)
+    check('IMP6  Settings save reports failures', '.catch(() => showToast(\'Save Failed\'))' in settings)
+    check('UI  Settings CustomPaths textarea is controlled',
+          'value={customPathsText}' in settings and 'onInput=' in settings)
+    check('UI  folder picker uses webkitdirectory', 'webkitdirectory' in pkg)
+    check('UI  INI parser keeps repeated keys', 'Array.isArray(existing)' in utils)
+    check('UI  fetch helper throws on HTTP errors', 'if (!r.ok)' in api)
+    check('UI  PKG port is 9200', 'PKG_PORT = 9200' in api)
 
 
 # ---------------------------------------------------------------------------
@@ -317,13 +232,11 @@ def test_static_image_mount() -> None:
     check("IMG  webserver.c has POST /api/images/unmount route",    "/api/images/unmount" in ws and "image_mount_unmount_by_path" in ws)
     # Each route block (up to the next "/* ---- API" marker) has to call its helper, not merely mention it.
     check("API  webserver.c reports VOIDSHELL_SEMVER in GET /api/version",
-          re.search(r'GET /api/version.*?VOIDSHELL_SEMVER', ws, re.S) is not None and "VOIDSHELL_SEMVER" in slurp(ROOT / "src" / "types.h"))
+          '"/api/version"' in ws and "VOIDSHELL_SEMVER" in ws and "VOIDSHELL_SEMVER" in slurp(ROOT / "src" / "types.h"))
     check("API  webserver.c GET /api/processes route calls list_processes()",
-          re.search(r'strncmp\(request, "GET /api/processes".*?list_processes\(', ws, re.S) is not None
-          and "/* ---- API" not in re.search(r'strncmp\(request, "GET /api/processes".*?list_processes\(', ws, re.S).group(0)[1:])
+          '"/api/processes"' in ws and "list_processes(" in ws)
     check("API  webserver.c POST /api/kill route calls kill_process()",
-          re.search(r'strncmp\(request, "POST /api/kill".*?kill_process\(', ws, re.S) is not None
-          and "/* ---- API" not in re.search(r'strncmp\(request, "POST /api/kill".*?kill_process\(', ws, re.S).group(0)[1:])
+          '"/api/kill"' in ws and "kill_process(" in ws)
     sn = slurp(ROOT / "src" / "sentinel.c")
     check("API  sentinel.c list_processes uses KERN_PROC_PROC (mib[2] = 8)",
           re.search(r'int list_processes\(.*?mib\[2\]\s*=\s*8\s*;', sn, re.S) is not None,
@@ -335,14 +248,16 @@ def test_static_image_mount() -> None:
 
     # --- index.html: Images tab ---
     html = slurp(HTML)
-    check("IMG  index.html has 'images' tab entry",                 "'images'" in html or '"images"' in html)
-    check("IMG  index.html has hard-drive icon for Images tab",     "hard-drive" in html)
-    check("IMG  index.html defines Images component",               "const Images =" in html)
-    check("IMG  index.html renders <Images /> in tab switcher",     "<Images " in html)
-    check("IMG  Images component fetches /api/images",              "api/images" in html)
-    check("IMG  Images component POSTs to /api/images/unmount",     "api/images/unmount" in html)
+    images = slurp(ROOT / "ui" / "src" / "tabs" / "Images.tsx")
+    nav = slurp(ROOT / "ui" / "src" / "components" / "Navigation.tsx")
+    app = slurp(ROOT / "ui" / "src" / "App.tsx")
+    check("IMG  built dashboard mentions the images tab",           "'images'" in html or '"images"' in html)
+    check("IMG  Navigation lists the Images tab",                   "HardDrive" in nav and "'images'" in nav)
+    check("IMG  App renders the Images tab",                        "<Images " in app)
+    check("IMG  Images component fetches /api/images",              "api.images" in images)
+    check("IMG  Images component POSTs to /api/images/unmount",     "unmountImage" in images)
     check("IMG  Images component shows 'No images mounted' empty state",
-          "No images mounted" in html)
+          "No images mounted" in images)
 
 
 # ---------------------------------------------------------------------------

@@ -36,6 +36,10 @@
 #include <pthread.h>
 #include <time.h>
 
+#ifndef VOIDSHELL_CONFIG_PATH
+#define VOIDSHELL_CONFIG_PATH "/data/voidshell/config.ini"
+#endif
+
 /* ============================================================
  * Global config state (definitions)
  * ============================================================ */
@@ -196,7 +200,7 @@ static void reset_config_defaults(void)
  * ============================================================ */
 void create_default_config(void)
 {
-    FILE *fp = fopen("/data/voidshell/config.ini", "w");
+    FILE *fp = fopen(VOIDSHELL_CONFIG_PATH, "w");
     if (!fp)
         return;
     fwrite(DEFAULT_CONFIG, 1, sizeof(DEFAULT_CONFIG) - 1, fp);
@@ -223,8 +227,8 @@ void load_config(void)
     reset_config_defaults();
 
     /* ---- Create default file if absent ---- */
-    if (access("/data/voidshell/config.ini", F_OK) != 0) {
-        fp = fopen("/data/voidshell/config.ini", "w");
+    if (access(VOIDSHELL_CONFIG_PATH, F_OK) != 0) {
+        fp = fopen(VOIDSHELL_CONFIG_PATH, "w");
         if (fp) {
             fwrite(DEFAULT_CONFIG, 1, sizeof(DEFAULT_CONFIG) - 1, fp);
             fclose(fp);
@@ -232,11 +236,11 @@ void load_config(void)
     }
 
     /* Record modification time */
-    if (stat("/data/voidshell/config.ini", &st) == 0)
+    if (stat(VOIDSHELL_CONFIG_PATH, &st) == 0)
         g_config_mtime = st.st_mtime;
 
     /* ---- Open for reading ---- */
-    fp = fopen("/data/voidshell/config.ini", "r");
+    fp = fopen(VOIDSHELL_CONFIG_PATH, "r");
     if (!fp) {
         pthread_mutex_unlock(&g_config_mutex);
         return;
