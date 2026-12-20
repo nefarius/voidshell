@@ -29,8 +29,9 @@ typedef void (*instance_sleep_fn)(int ms);
 /*
  * Stop every other VoidShell: processes named VOIDSHELL_PROC_NAME, plus a live
  * pid-file process whose name is VOIDSHELL_PROC_NAME or VOIDSHELL_LEGACY_NAME.
- * Sends SIGTERM, waits up to 5 s, re-checks the name, then SIGKILL.
- * Returns 0 when no other instance remains, -1 if a kill failed.
+ * Re-checks the name, sends SIGTERM, waits up to 5 s, re-checks again, then SIGKILL.
+ * Returns 0 when no other instance remains, -1 if a kill failed or more copies
+ * were found than can be tracked.
  */
 int instance_terminate_existing(const char *pidfile_path,
                                 const char *self_name,

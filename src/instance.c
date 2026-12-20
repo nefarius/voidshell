@@ -125,6 +125,7 @@ struct collect {
     const char *self_name;
     struct candidate items[MAX_CANDIDATES];
     int count;
+    int overflow;
 };
 
 static int already_collected(const struct collect *c, int pid)
@@ -142,8 +143,10 @@ static void collect_pid(struct collect *c, int pid, int from_pidfile)
 {
     if (pid <= 1 || pid == c->my_pid || already_collected(c, pid))
         return;
-    if (c->count >= MAX_CANDIDATES)
+    if (c->count >= MAX_CANDIDATES) {
+        c->overflow = 1;
         return;
+    }
     c->items[c->count].pid = pid;
     c->items[c->count].from_pidfile = from_pidfile;
     c->count++;
@@ -177,17 +180,25 @@ static int wait_until_gone(instance_signal_fn signal_pid, instance_sleep_fn slee
     return process_gone(signal_pid, pid);
 }
 
-static int name_still_allowed(instance_list_fn list_procs, int pid,
-                              const char *self_name, int from_pidfile)
+/* 1 if pid is still a VoidShell target, 0 if it is gone or reused, -1 if listing failed. */
+static int confirm_target(instance_list_fn list_procs, instance_signal_fn signal_pid, int pid,
+                          const char *self_name, int from_pidfile)
 {
     char name[20];
-    int found = lookup_name(list_procs, pid, name, sizeof(name));
+    int found;
 
-    if (found <= 0)
+    if (process_gone(signal_pid, pid))
+        return 0;
+    found = lookup_name(list_procs, pid, name, sizeof(name));
+    if (found < 0)
+        return -1;
+    if (found == 0)
         return 0;
     if (self_name && strcmp(name, self_name) == 0)
         return 1;
-    return from_pidfile && is_voidshell_proc_name(name);
+    if (from_pidfile && is_voidshell_proc_name(name))
+        return 1;
+    return 0;
 }
 
 static int terminate_pid(int pid,
@@ -197,6 +208,12 @@ static int terminate_pid(int pid,
                          instance_signal_fn signal_pid,
                          instance_sleep_fn sleep_ms)
 {
+    int confirmed;
+
+    confirmed = confirm_target(list_procs, signal_pid, pid, self_name, from_pidfile);
+    if (confirmed <= 0)
+        return confirmed;
+
     if (signal_pid(pid, SIGTERM) != 0) {
         if (errno == ESRCH)
             return 0;
@@ -206,8 +223,9 @@ static int terminate_pid(int pid,
     if (wait_until_gone(signal_pid, sleep_ms, pid))
         return 0;
 
-    if (!name_still_allowed(list_procs, pid, self_name, from_pidfile))
-        return process_gone(signal_pid, pid) ? 0 : -1;
+    confirmed = confirm_target(list_procs, signal_pid, pid, self_name, from_pidfile);
+    if (confirmed <= 0)
+        return confirmed;
 
     if (signal_pid(pid, SIGKILL) != 0) {
         if (errno == ESRCH)
@@ -255,5 +273,7 @@ int instance_terminate_existing(const char *pidfile_path,
                           list_procs, signal_pid, sleep_ms) != 0)
             rc = -1;
     }
+    if (c.overflow)
+        return -1;
     return rc;
 }

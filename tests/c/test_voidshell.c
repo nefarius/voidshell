@@ -183,7 +183,7 @@ static void test_config(void)
     CHECK(g_whitelist_count == 0, "config reload resets whitelist");
 }
 
-#define FAKE_MAX 8
+#define FAKE_MAX 20
 
 struct fake_proc {
     int pid;
@@ -199,6 +199,8 @@ static int g_kills[FAKE_MAX];
 static int g_kill_count;
 static int g_terms[FAKE_MAX];
 static int g_term_count;
+static int g_list_calls;
+static int g_reuse_after_collect;
 
 static void fake_reset(void)
 {
@@ -206,6 +208,8 @@ static void fake_reset(void)
     g_fake_count = 0;
     g_kill_count = 0;
     g_term_count = 0;
+    g_list_calls = 0;
+    g_reuse_after_collect = 0;
 }
 
 static void fake_add(int pid, const char *name, int ignore_term, int reuse_as_other)
@@ -232,6 +236,14 @@ static int fake_list(instance_process_cb cb, void *ctx)
 {
     int i;
     int count = 0;
+
+    g_list_calls++;
+    if (g_reuse_after_collect && g_list_calls > 1) {
+        for (i = 0; i < g_fake_count; i++) {
+            if (g_fake[i].alive)
+                strncpy(g_fake[i].name, "kstuff.elf", sizeof(g_fake[i].name) - 1);
+        }
+    }
     for (i = 0; i < g_fake_count; i++) {
         if (!g_fake[i].alive)
             continue;
@@ -309,6 +321,7 @@ static void test_terminate(void)
 {
     const char *path = "build/voidshell.pid";
     int rc;
+    int i;
 
     mkdir("build", 0777);
 
@@ -343,14 +356,29 @@ static void test_terminate(void)
     fake_add(60, "voidshell.elf", 1, 1);
     unlink(path);
     rc = instance_terminate_existing(path, "voidshell.elf", 99, fake_list, fake_signal, fake_sleep);
-    CHECK(rc != 0 && fake_find(60)->alive && g_kill_count == 0,
+    CHECK(rc == 0 && fake_find(60)->alive && g_kill_count == 0,
           "terminate does not SIGKILL a reused pid whose name changed");
+
+    fake_reset();
+    fake_add(61, "voidshell.elf", 0, 0);
+    g_reuse_after_collect = 1;
+    unlink(path);
+    rc = instance_terminate_existing(path, "voidshell.elf", 99, fake_list, fake_signal, fake_sleep);
+    CHECK(rc == 0 && fake_find(61)->alive && g_term_count == 0,
+          "terminate does not SIGTERM a pid reused before the first signal");
 
     fake_reset();
     fake_add(70, "voidshell.elf", 0, 0);
     unlink(path);
     rc = instance_terminate_existing(path, "voidshell.elf", 70, fake_list, fake_signal, fake_sleep);
     CHECK(rc == 0 && fake_find(70)->alive, "terminate does not stop this process");
+
+    fake_reset();
+    for (i = 0; i < 17; i++)
+        fake_add(100 + i, "voidshell.elf", 0, 0);
+    unlink(path);
+    rc = instance_terminate_existing(path, "voidshell.elf", 99, fake_list, fake_signal, fake_sleep);
+    CHECK(rc != 0, "terminate reports overflow when more than 16 copies match");
 
     unlink(path);
 }

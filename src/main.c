@@ -426,6 +426,7 @@ int main(void)
                                     (int)getpid(), instance_list_procs, instance_kill,
                                     instance_sleep_ms) != 0) {
         log_startup("Could not stop a running VoidShell instance.");
+        return 1;
     }
 
     if (g_enable_web_server && webserver_bind() != 0) {
