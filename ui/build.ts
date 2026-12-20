@@ -31,7 +31,7 @@ if (!result.success) {
 const bundle = await result.outputs[0].text();
 const template = readFileSync("template.html", "utf-8");
 const output = template
-  .replace("<!-- STYLE_PLACEHOLDER -->", `<style>${css}</style>`)
-  .replace("<!-- BUNDLE_PLACEHOLDER -->", `<script>${bundle}</script>`);
+  .replace("<!-- STYLE_PLACEHOLDER -->", () => `<style>${css}</style>`)
+  .replace("<!-- BUNDLE_PLACEHOLDER -->", () => `<script>${bundle}</script>`);
 writeFileSync("../www/index.html", output);
 console.log(`Built: www/index.html (${(output.length / 1024).toFixed(1)} KB)`);

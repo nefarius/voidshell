@@ -6,9 +6,11 @@
 #include <stdarg.h>
 
 #define HTTP_INITIAL_CAP   8192
-#define HTTP_MAX_CAP       (256 * 1024)
-#define HTTP_READ_DEADLINE_MS 15000
+#define HTTP_MAX_HEADER    (64 * 1024)
 #define HTTP_MAX_BODY      (256 * 1024)
+/* Headers + body + NUL so a max-size POST is not rejected as 413. */
+#define HTTP_MAX_CAP       (HTTP_MAX_HEADER + HTTP_MAX_BODY + 1)
+#define HTTP_READ_DEADLINE_MS 15000
 
 typedef struct {
     char  *data;

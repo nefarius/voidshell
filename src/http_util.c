@@ -300,6 +300,10 @@ int http_read_request(int sock, char **buf, size_t *len, size_t max_body)
             sep = strstr(data, "\r\n\r\n");
             if (sep) {
                 header_bytes = (size_t)(sep + 4 - data);
+                if (header_bytes > HTTP_MAX_HEADER) {
+                    free(data);
+                    return 413;
+                }
                 content_length = find_content_length(data, sep);
                 if (content_length == -2 || (content_length >= 0 && (size_t)content_length > max_body)) {
                     free(data);
@@ -307,6 +311,9 @@ int http_read_request(int sock, char **buf, size_t *len, size_t max_body)
                 }
                 if (content_length < 0)
                     content_length = 0;
+            } else if (got > HTTP_MAX_HEADER) {
+                free(data);
+                return 413;
             }
         }
 
@@ -358,12 +365,19 @@ int http_read_request(int sock, char **buf, size_t *len, size_t max_body)
 int http_parse_headers(char *buf, size_t len, http_request_t *req)
 {
     char *sep;
+    size_t header_bytes;
+    size_t available;
+    size_t declared;
 
-    (void)len;
+    if (!buf || len < 4)
+        return -1;
     if (http_parse_request_line(buf, req) != 0)
         return -1;
     sep = strstr(buf, "\r\n\r\n");
     if (!sep)
+        return -1;
+    header_bytes = (size_t)(sep + 4 - buf);
+    if (header_bytes > len)
         return -1;
     req->headers = buf;
     req->headers_len = (size_t)(sep - buf);
@@ -371,7 +385,10 @@ int http_parse_headers(char *buf, size_t len, http_request_t *req)
     req->content_length = find_content_length(buf, sep);
     if (req->content_length < 0)
         req->content_length = 0;
-    req->body_len = (size_t)req->content_length;
+    declared = (size_t)req->content_length;
+    available = len - header_bytes;
+    /* Never advertise more body bytes than the buffer actually holds. */
+    req->body_len = available < declared ? available : declared;
     return 0;
 }
 

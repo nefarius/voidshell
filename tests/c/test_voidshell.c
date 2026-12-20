@@ -63,6 +63,13 @@ static void test_http_parse(void)
     CHECK(http_safe_title_id("PPSA01234") && !http_safe_title_id("../x"), "title id validator");
     CHECK(http_path_is_pkg_in_scan_dir("/user/data/void_tmp/a.pkg"), "pkg path in scan dir");
     CHECK(!http_path_is_pkg_in_scan_dir("/user/data/void_tmp/../etc/passwd.pkg"), "pkg path rejects ..");
+
+    {
+        char truncated[] = "POST /api/launch HTTP/1.1\r\nContent-Length: 9\r\n\r\nPPSA";
+        CHECK(http_parse_headers(truncated, strlen(truncated), &req) == 0 &&
+              req.content_length == 9 && req.body_len == 4,
+              "truncated body_len stays within received bytes");
+    }
 }
 
 static void *serve_split(void *arg)
@@ -99,6 +106,53 @@ static void test_split_http(void)
     close(sv[1]);
 }
 
+static void *serve_max_body(void *arg)
+{
+    int fd = *(int *)arg;
+    char hdr[128];
+    int n = snprintf(hdr, sizeof(hdr),
+                     "POST /api/save_ini HTTP/1.1\r\nContent-Length: %d\r\n\r\n",
+                     HTTP_MAX_BODY);
+    char chunk[4096];
+    size_t left = HTTP_MAX_BODY;
+
+    if (n > 0)
+        send(fd, hdr, (size_t)n, 0);
+    memset(chunk, 'A', sizeof(chunk));
+    while (left > 0) {
+        size_t want = left > sizeof(chunk) ? sizeof(chunk) : left;
+        ssize_t sent = send(fd, chunk, want, 0);
+        if (sent <= 0)
+            break;
+        left -= (size_t)sent;
+    }
+    return NULL;
+}
+
+static void test_max_body_http(void)
+{
+    int sv[2];
+    pthread_t tid;
+    char *buf = NULL;
+    size_t len = 0;
+    http_request_t req;
+    int rc;
+
+    CHECK(HTTP_MAX_CAP > HTTP_MAX_BODY, "request cap leaves room for headers");
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "max-body socketpair");
+    pthread_create(&tid, NULL, serve_max_body, &sv[1]);
+    rc = http_read_request(sv[0], &buf, &len, HTTP_MAX_BODY);
+    pthread_join(tid, NULL);
+    CHECK(rc == 0 && buf != NULL, "max-size body is accepted");
+    if (buf) {
+        CHECK(http_parse_headers(buf, len, &req) == 0 && req.body_len == (size_t)HTTP_MAX_BODY,
+              "max-size body length matches Content-Length");
+        free(buf);
+    }
+    close(sv[0]);
+    close(sv[1]);
+}
+
 static void test_config(void)
 {
     FILE *fp = fopen(VOIDSHELL_CONFIG_PATH, "w");
@@ -124,6 +178,8 @@ static void test_logging(void)
     struct stat st;
     int i;
     mkdir("build/logs", 0777);
+    unlink("build/logs/debug.log");
+    unlink("build/logs/debug.log.1");
     for (i = 0; i < 8000; i++)
         log_debug("rotation line %d with padding XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", i);
     CHECK(stat("build/logs/debug.log.1", &st) == 0, "debug.log rotates at 256 KB");
@@ -136,6 +192,7 @@ int main(void)
     test_strbuf();
     test_http_parse();
     test_split_http();
+    test_max_body_http();
     test_config();
     test_logging();
     if (g_fails) {

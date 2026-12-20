@@ -45,12 +45,24 @@
 
 static pthread_mutex_t g_main_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_main_cond  = PTHREAD_COND_INITIALIZER;
+static unsigned        g_main_wake_gen;
 
 void wake_main_loop(void)
 {
     pthread_mutex_lock(&g_main_mutex);
-    pthread_cond_signal(&g_main_cond);
+    g_main_wake_gen++;
+    pthread_cond_broadcast(&g_main_cond);
     pthread_mutex_unlock(&g_main_mutex);
+}
+
+static unsigned main_wake_generation(void)
+{
+    unsigned gen;
+
+    pthread_mutex_lock(&g_main_mutex);
+    gen = g_main_wake_gen;
+    pthread_mutex_unlock(&g_main_mutex);
+    return gen;
 }
 
 static void on_shutdown_signal(int sig)
@@ -79,6 +91,36 @@ static void wait_main_loop_ms(int timeout_ms)
             rc = pthread_cond_timedwait(&g_main_cond, &g_main_mutex, &ts);
         pthread_mutex_unlock(&g_main_mutex);
         if (rc == 0)
+            return;
+        timeout_ms -= slice;
+    }
+}
+
+/* Wait for the scan interval, but return immediately if wake_main_loop()
+ * ran after `seen_gen` was sampled. That covers a launch or rescan that
+ * arrives while the main thread is scanning and not yet waiting. */
+static void wait_main_loop_until(int timeout_ms, unsigned seen_gen)
+{
+    while (timeout_ms > 0 && atomic_load(&g_running)) {
+        struct timespec ts;
+        int slice = timeout_ms > 1000 ? 1000 : timeout_ms;
+        int woken;
+
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += slice / 1000;
+        ts.tv_nsec += (long)(slice % 1000) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_mutex_lock(&g_main_mutex);
+        woken = 0;
+        if (atomic_load(&g_running) && g_main_wake_gen == seen_gen)
+            pthread_cond_timedwait(&g_main_cond, &g_main_mutex, &ts);
+        if (g_main_wake_gen != seen_gen)
+            woken = 1;
+        pthread_mutex_unlock(&g_main_mutex);
+        if (woken)
             return;
         timeout_ms -= slice;
     }
@@ -421,6 +463,7 @@ int main(void)
     while (atomic_load(&g_running)) {
         int sleep_ms = 1000;  /* default: 1 s (used when paused) */
         char launch_id[0x20];
+        unsigned wake_gen = main_wake_generation();
 
         /* Launch is accepted even while the scanner is paused. */
         pthread_mutex_lock(&g_cmd_mutex);
@@ -468,7 +511,7 @@ int main(void)
             pthread_mutex_unlock(&g_config_mutex);
         }
 
-        wait_main_loop_ms(sleep_ms);
+        wait_main_loop_until(sleep_ms, wake_gen);
     }
 
     webserver_request_stop();

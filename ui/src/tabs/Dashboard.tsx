@@ -51,6 +51,7 @@ const Hero = ({ activeGame, library, onLaunch }: { activeGame: string; library: 
     <div className={`${visibilityClass} md:h-80 rounded-3xl relative overflow-hidden border border-black/5 dark:border-white/10 group shadow-xl dark:shadow-black/50 transition-all mb-6 flex flex-col md:block`}>
       <div key={gameData.id} className="absolute inset-0 animate-[fadeIn_1s_ease-out] z-0">
         <img src={`${API_BASE}/assets/pic?id=${gameData.id}`}
+          alt=""
           onError={e => { (e.target as HTMLImageElement).style.display = 'none'; }}
           className="absolute inset-0 w-full h-full object-cover brightness-90" />
         <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent"></div>
@@ -73,6 +74,7 @@ const Hero = ({ activeGame, library, onLaunch }: { activeGame: string; library: 
           </div>
         </div>
         <img src={`${API_BASE}/assets/icon?id=${gameData.id}`}
+          alt=""
           onError={e => { (e.target as HTMLImageElement).src = PLACEHOLDER_IMG; }}
           className="w-20 h-20 md:w-28 md:h-28 rounded-2xl shadow-2xl border border-white/20 order-1 md:order-2 md:rotate-3 md:group-hover:rotate-0 transition-transform duration-500 self-end md:self-auto bg-gray-200 dark:bg-void-800" />
       </div>
