@@ -14,7 +14,6 @@ bool has_been_fixed(const char *title_id);
 void mark_as_fixed(const char *title_id, const char *content);
 void mount_and_install(const char *src_path, const char *title_id,
                        const char *display_name, int skip_sce_sys);
-int  find_user_tables_callback(void *unused, int argc, char **argv, char **col_names);
 void update_app_db(const char *title_id);
 int  get_game_info_extended(const char *app_path, void *info_out);
 int  get_game_info(const char *app_path, char *title_id_out, char *title_name_out);

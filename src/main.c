@@ -67,6 +67,9 @@ int init_work_dirs(void)
     if (stat("/data/voidshell/payloads", &st) != 0)
         mkdir("/data/voidshell/payloads", 0777);
 
+    if (stat("/data/voidshell/history", &st) != 0)
+        mkdir("/data/voidshell/history", 0777);
+
     return 1;
 }
 
@@ -84,9 +87,8 @@ void write_pid_file(void)
 /* ---- init_mutexes ---- */
 void init_mutexes(void)
 {
-    pthread_mutex_init(&g_lib_mutex,      NULL);
-    pthread_mutex_init(&g_sentinel_mutex, NULL);
-    pthread_mutex_init(&g_stats_mutex,    NULL);
+    /* Mutexes are statically initialised in globals.c so load_config()
+     * can lock g_config_mutex during startup, before this call. */
 }
 
 /* ---- detect_local_ip ---- */
@@ -104,11 +106,12 @@ void detect_local_ip(void)
         dns.sin_family      = AF_INET;
         dns.sin_port        = htons(53);
         dns.sin_addr.s_addr = inet_addr("8.8.8.8");
-        connect(sock, (struct sockaddr *)&dns, sizeof(dns));
-        struct sockaddr_in local;
-        socklen_t local_len = sizeof(local);
-        getsockname(sock, (struct sockaddr *)&local, &local_len);
-        inet_ntop(AF_INET, &local.sin_addr, g_ip_address, sizeof(g_ip_address));
+        if (connect(sock, (struct sockaddr *)&dns, sizeof(dns)) == 0) {
+            struct sockaddr_in local;
+            socklen_t local_len = sizeof(local);
+            if (getsockname(sock, (struct sockaddr *)&local, &local_len) == 0)
+                inet_ntop(AF_INET, &local.sin_addr, g_ip_address, sizeof(g_ip_address));
+        }
         close(sock);
     }
 }
@@ -244,8 +247,14 @@ static void *thread_image_scan_loop(void *arg)
     while (g_running) {
         if (!g_paused)
             image_mount_scan();
-        for (int i = 0; i < g_img_scan_interval && g_running; i++)
-            sleep(1);
+        {
+            int interval;
+            pthread_mutex_lock(&g_config_mutex);
+            interval = g_img_scan_interval;
+            pthread_mutex_unlock(&g_config_mutex);
+            for (int i = 0; i < interval && g_running; i++)
+                sleep(1);
+        }
     }
     return NULL;
 }
@@ -291,25 +300,6 @@ int main(void)
 
     /* --- 2. Ensure directory tree exists --- */
     init_work_dirs();
-
-    /* --- 3. Date expiry check ---
-     *
-     * Original window (beta): Feb 8-20 2026 only.
-     * Extended window (V1.1): all of 2026, Jan 1 – Dec 31.
-     *
-     * Valid if tm_year == 126 (2026).  Expires Jan 1 2027.
-     */
-    {
-        time_t raw = time(NULL);
-        struct tm *lt = localtime(&raw);
-        /* Valid for the entire calendar year 2026 */
-        if (lt->tm_year != 126 /* 2026 */) {
-            log_startup("LICENSE EXPIRED or TAMPER DETECTED. Date: %d-%d-%d",
-                        lt->tm_year + 1900, lt->tm_mon + 1, lt->tm_mday);
-            notify_system("VoidShell Expired.\nContact VoidWhisper.");
-            return 0;
-        }
-    }
 
     /* --- 4. Kernel / kstuff init --- */
     if (!init_kernel_offsets()) {
@@ -393,13 +383,8 @@ int main(void)
                 notify_system("Rescan Requested");
                 g_cmd_rescan = 0;
                 refresh_library();
-                /* Clear the 512-slot path cache:
-                 * Each slot occupies 0x421 bytes; the cache has 512 entries
-                 * (total cache array = 512 * 0x421 bytes).
-                 * The Ghidra decompile clears cache[0x420], cache[0x841], ...
-                 * which are the "used" sentinel bytes at the end of each slot. */
-                for (int ci = 0x420; ci < 0x84620; ci += 0x421)
-                    cache[ci] = 0;
+                for (int ci = 0; ci < PATH_CACHE_SLOTS; ci++)
+                    path_cache[ci].valid = 0;
             }
 
             /* Handle launch command */

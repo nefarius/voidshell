@@ -70,7 +70,7 @@ if command -v nc &>/dev/null; then
     nc -w 5 "$PS5_IP" "$PORT" < "$ELF"
     echo "      Sent via nc"
 elif command -v socat &>/dev/null; then
-    socat - TCP:"$PS5_IP":"$PORT",crnl < "$ELF"
+    socat - TCP:"$PS5_IP":"$PORT" < "$ELF"
     echo "      Sent via socat"
 else
     echo "ERROR: Neither nc nor socat found. Install one and retry."

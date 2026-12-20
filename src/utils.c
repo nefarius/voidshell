@@ -82,6 +82,10 @@ int extract_json_string(const char *json_buf, const char *key,
     const char *p;
     size_t key_len, i;
 
+    if (!json_buf || !key || !out || out_size == 0)
+        return -3;
+    out[0] = '\0';
+
     /* Build search token: `"key"` */
     snprintf(search, sizeof(search), "\"%s\"", key);
     p = strstr(json_buf, search);
@@ -107,11 +111,21 @@ int extract_json_string(const char *json_buf, const char *key,
         return -3;
     }
 
-    /* Copy quoted string content */
+    /* Copy quoted string content, honouring backslash escapes */
     p++; /* skip opening '"' */
     i = 0;
     while (i < out_size - 1 && *p != '\0' && *p != '"') {
-        out[i++] = *p++;
+        if (*p == '\\' && p[1] != '\0') {
+            p++;
+            if (*p == '"' || *p == '\\' || *p == '/')
+                out[i++] = *p++;
+            else if (*p == 'n') { out[i++] = '\n'; p++; }
+            else if (*p == 't') { out[i++] = '\t'; p++; }
+            else
+                out[i++] = *p++;
+        } else {
+            out[i++] = *p++;
+        }
     }
     out[i] = '\0';
     return 0;
@@ -170,18 +184,22 @@ char *strcasestr_local(const char *haystack, const char *needle)
 /* ============================================================
  * sanitize_filename  (addr 0x105e00)
  * ============================================================
- * Replaces any char that is not alphanumeric or in {'-', '.', '_', '/'}
- * with '_'.  Allowed set matches the bitmask: 0x4000000000003 at
- * offset from '-' (0x2d).
+ * Replaces any char that is not alphanumeric or in {'-', '.', '_'}
+ * with '_'. Path separators are replaced so a filename cannot escape
+ * the destination directory.
  */
 void sanitize_filename(char *filename)
 {
     unsigned char c;
 
+    if (!filename)
+        return;
+
     while ((c = (unsigned char)*filename) != '\0') {
-        if (!isalnum((int)(char)c)) {
-            /* Allow: '-' (0x2d), '.' (0x2e), '/' (0x2f), '_' (0x5f) */
-            if (c != '-' && c != '.' && c != '/' && c != '_') {
+        if (!isalnum(c)) {
+            /* Allow: '-' '.' '_' ; path separators are replaced so a
+             * filename cannot escape the destination directory. */
+            if (c != '-' && c != '.' && c != '_') {
                 *filename = '_';
             }
         }
@@ -210,16 +228,13 @@ void notify_system(const char *fmt, ...)
      * Total = 45 + 3075 = 3120 = 0xC30
      */
     char buf[0xC30];
-    char msg[0xC03];
     va_list ap;
-
-    va_start(ap, fmt);
-    vsnprintf(msg, sizeof(msg), fmt, ap);
-    va_end(ap);
 
     memset(buf, 0, sizeof(buf));
     /* Message text lives at buf+0x2D (= 45 bytes in) */
-    strncpy(buf + 0x2D, msg, sizeof(msg) - 1);
+    va_start(ap, fmt);
+    vsnprintf(buf + 0x2D, 0xC03, fmt, ap);
+    va_end(ap);
 
     sceKernelSendNotificationRequest(0, buf, sizeof(buf), 0);
 }

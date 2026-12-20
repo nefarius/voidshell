@@ -53,6 +53,7 @@ void create_default_config(void);
  * EnableSentinel=true
  * DefaultDelay=10000
  * FastResume=true
+ * ResumeDelay=3000
  * ShowDebugNotify=true
  *
  * [SentinelWhitelist]

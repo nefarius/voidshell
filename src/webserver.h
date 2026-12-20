@@ -40,7 +40,8 @@ extern char  g_pkg_list_json[0x3e800];
 
 /* Web server port */
 #define WEBSERVER_PORT  7007
-#define PKGSERVER_PORT  12576  /* 0x3120 */
+#define PKGSERVER_PORT  9200
+#define ELFLDR_PORT     9021
 
 /* Default scan paths (NULL-terminated, from binary data) */
 extern const char *DEFAULT_SCAN_PATHS[];

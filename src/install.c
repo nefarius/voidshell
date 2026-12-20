@@ -17,10 +17,10 @@
 #include <fcntl.h>
 #include <pthread.h>
 
-int  user_table_count = 0;
-char user_tables[10][0x100];
-
 void pkg_log(const char *fmt, ...); /* defined in webserver.c */
+
+static pthread_mutex_t g_install_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t  g_install_title_dir_once = PTHREAD_ONCE_INIT;
 
 /* ---- app_install_title_dir ----
  * sceAppInstUtilAppInstallTitleDir is resolved lazily: some firmware (e.g. 13.40)
@@ -29,24 +29,25 @@ void pkg_log(const char *fmt, ...); /* defined in webserver.c */
  * without the explicit registration call. */
 typedef int (*install_title_dir_fn)(const char *, const char *, int);
 
+static install_title_dir_fn g_install_title_dir_fn = NULL;
+
+static void resolve_install_title_dir(void)
+{
+    int h = sceKernelLoadStartModule(
+                "/system/common/lib/libSceAppInstUtil.sprx",
+                0, NULL, 0, NULL, NULL);
+    void *sym = NULL;
+    if (h > 0 &&
+        sceKernelDlsym(h, "sceAppInstUtilAppInstallTitleDir", &sym) == 0 && sym)
+        g_install_title_dir_fn = (install_title_dir_fn)sym;
+    else
+        pkg_log("sceAppInstUtilAppInstallTitleDir unavailable on this firmware; skipping");
+}
+
 static int app_install_title_dir(const char *tid, const char *base)
 {
-    static install_title_dir_fn fn = NULL;
-    static int tried = 0;
-
-    if (!tried) {
-        int h = sceKernelLoadStartModule(
-                    "/system/common/lib/libSceAppInstUtil.sprx",
-                    0, NULL, 0, NULL, NULL);
-        void *sym = NULL;
-        if (h > 0 &&
-            sceKernelDlsym(h, "sceAppInstUtilAppInstallTitleDir", &sym) == 0 && sym)
-            fn = (install_title_dir_fn)sym;
-        else
-            pkg_log("sceAppInstUtilAppInstallTitleDir unavailable on this firmware; skipping");
-        tried = 1;
-    }
-    return fn ? fn(tid, base, 0) : 0;
+    pthread_once(&g_install_title_dir_once, resolve_install_title_dir);
+    return g_install_title_dir_fn ? g_install_title_dir_fn(tid, base, 0) : 0;
 }
 
 #ifndef MNT_NULLFS
@@ -60,14 +61,22 @@ int copy_file(const char *src, const char *dst)
     FILE  *fin, *fout;
     size_t n;
 
-    buf = malloc(0x8000);
+    buf = malloc(0x20000);
     if (!buf) return -1;
     fin = fopen(src, "rb");
     if (!fin) { free(buf); return -1; }
     fout = fopen(dst, "wb");
     if (!fout) { fclose(fin); free(buf); return -1; }
-    while ((n = fread(buf, 1, 0x8000, fin)) > 0)
-        fwrite(buf, 1, n, fout);
+    while ((n = fread(buf, 1, 0x20000, fin)) > 0) {
+        if (fwrite(buf, 1, n, fout) != n) {
+            fclose(fout); fclose(fin); free(buf);
+            return -1;
+        }
+    }
+    if (ferror(fin) || ferror(fout)) {
+        fclose(fout); fclose(fin); free(buf);
+        return -1;
+    }
     fclose(fout); fclose(fin); free(buf);
     return 0;
 }
@@ -117,8 +126,7 @@ void copy_dir(const char *src, const char *dst)
 /* ---- get_game_info_extended  (0x101370) ---- */
 int get_game_info_extended(const char *app_path, void *info_out)
 {
-    typedef struct { char titleId[0x20]; char titleName[0x100]; char contentVersion[0x10]; char regionCode[5]; } GI;
-    GI *info = (GI *)info_out;
+    game_info_t *info = (game_info_t *)info_out;
     char pp[1024]; FILE *fp; long sz; char *buf; const char *ts;
 
     snprintf(pp, sizeof(pp), "%s/sce_sys/param.json", app_path);
@@ -145,48 +153,103 @@ int get_game_info_extended(const char *app_path, void *info_out)
 /* ---- get_game_info  (0x101670) ---- */
 int get_game_info(const char *app_path, char *tid, char *tname)
 {
-    typedef struct { char titleId[0x20]; char titleName[0x100]; char contentVersion[0x10]; char regionCode[5]; } GI;
-    GI info; int rc;
+    game_info_t info; int rc;
     memset(&info,0,sizeof(info));
     rc = get_game_info_extended(app_path,&info);
-    if (rc==0) { strncpy(tid,info.titleId,0x20); strncpy(tname,info.titleName,0x100); }
+    if (rc==0) {
+        strncpy(tid, info.titleId, 0x1f); tid[0x1f] = '\0';
+        strncpy(tname, info.titleName, 0xff); tname[0xff] = '\0';
+    }
     return rc;
 }
 
-/* ---- find_user_tables_callback  (0x101730) ---- */
-int find_user_tables_callback(void *u, int argc, char **argv, char **cn)
+static int valid_concepticon_table(const char *name)
 {
-    (void)u; (void)cn;
-    if (argc>0 && argv[0] && user_table_count<10) {
-        strncpy(user_tables[user_table_count],argv[0],0xFF);
-        user_tables[user_table_count++][0xFF]='\0';
+    const char *p;
+    if (!name || strncmp(name, "tbl_concepticoninfo_", 20) != 0)
+        return 0;
+    p = name + 20;
+    if (*p == '\0')
+        return 0;
+    for (; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_'))
+            return 0;
     }
-    return 0;
+    return 1;
+}
+
+static int exec_bound_update(sqlite3 *db, const char *sql, const char *tid)
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc;
+    char meta[128], snd[160], icon[160], pic[160];
+
+    snprintf(meta, sizeof(meta), "/user/appmeta/%s", tid);
+    snprintf(snd,  sizeof(snd),  "/user/appmeta/%s/snd0.at9", tid);
+    snprintf(icon, sizeof(icon), "/user/appmeta/%s/icon0.png", tid);
+    snprintf(pic,  sizeof(pic),  "/user/appmeta/%s/pic0.png", tid);
+
+    rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return rc;
+    sqlite3_bind_text(stmt, 1, meta, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, snd,  -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, icon, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, pic,  -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, tid,  -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return (rc == SQLITE_DONE) ? SQLITE_OK : rc;
 }
 
 /* ---- update_app_db  (0x101770) ---- */
 void update_app_db(const char *tid)
 {
-    sqlite3 *db; char sql[2048]; char *err=NULL; int i;
-    if (!g_enable_db_patch) return;
-    if (sqlite3_open_v2("/system_data/priv/mms/app.db",&db,SQLITE_OPEN_READWRITE,NULL)!=SQLITE_OK) return;
-    snprintf(sql,sizeof(sql),
-        "BEGIN TRANSACTION; UPDATE tbl_contentinfo SET "
-        "metaDataPath='/user/appmeta/%s',snd0Info='/user/appmeta/%s/snd0.at9',"
-        "icon0Info='/user/appmeta/%s/icon0.png',pic0Info='/user/appmeta/%s/pic0.png' "
-        "WHERE titleId='%s'; COMMIT;", tid,tid,tid,tid,tid);
-    sqlite3_exec(db,sql,NULL,NULL,&err); if(err)sqlite3_free(err);
-    user_table_count=0;
-    sqlite3_exec(db,"SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'tbl_concepticoninfo_%';",
-                 find_user_tables_callback,NULL,NULL);
-    for (i=0;i<user_table_count;i++) {
-        snprintf(sql,sizeof(sql),
-            "BEGIN TRANSACTION; UPDATE %s SET "
-            "metaDataPath='/user/appmeta/%s',snd0Info='/user/appmeta/%s/snd0.at9',"
-            "icon0Info='/user/appmeta/%s/icon0.png',pic0Info='/user/appmeta/%s/pic0.png' "
-            "WHERE primaryTitleId='%s'; COMMIT;",
-            user_tables[i],tid,tid,tid,tid,tid);
-        err=NULL; sqlite3_exec(db,sql,NULL,NULL,&err); if(err)sqlite3_free(err);
+    sqlite3 *db;
+    sqlite3_stmt *stmt = NULL;
+    char tables[10][0x100];
+    int table_count = 0;
+    int i;
+
+    if (!g_enable_db_patch || !tid || tid[0] == '\0')
+        return;
+    if (sqlite3_open_v2("/system_data/priv/mms/app.db", &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK)
+        return;
+    sqlite3_busy_timeout(db, 3000);
+
+    sqlite3_exec(db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
+    exec_bound_update(db,
+        "UPDATE tbl_contentinfo SET "
+        "metaDataPath=?, snd0Info=?, icon0Info=?, pic0Info=? "
+        "WHERE titleId=?;",
+        tid);
+    sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+
+    if (sqlite3_prepare_v2(db,
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'tbl_concepticoninfo_%';",
+            -1, &stmt, NULL) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW && table_count < 10) {
+            const char *name = (const char *)sqlite3_column_text(stmt, 0);
+            if (!valid_concepticon_table(name))
+                continue;
+            strncpy(tables[table_count], name, 0xff);
+            tables[table_count][0xff] = '\0';
+            table_count++;
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    for (i = 0; i < table_count; i++) {
+        char sql[512];
+        snprintf(sql, sizeof(sql),
+                 "UPDATE %s SET metaDataPath=?, snd0Info=?, icon0Info=?, pic0Info=? "
+                 "WHERE primaryTitleId=?;",
+                 tables[i]);
+        sqlite3_exec(db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
+        exec_bound_update(db, sql, tid);
+        sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
     }
     sqlite3_close(db);
 }
@@ -276,10 +339,13 @@ void mount_and_install(const char *src_path, const char *tid,
         sceKernelUsleep(200000);
         if (rc!=0 && rc!=(int)0x80870002) return;
         notify_system("Installed: %s",display_name);
+        pthread_mutex_lock(&g_session_mutex);
         if (g_session_count<200) {
-            strncpy(g_session_installed[g_session_count],tid,0x1f);
+            strncpy(g_session_installed[g_session_count], tid, 0x1f);
+            g_session_installed[g_session_count][0x1f] = '\0';
             g_session_count++;
         }
+        pthread_mutex_unlock(&g_session_mutex);
     }
     snprintf(hist,sizeof(hist),"/data/voidshell/history/%s",tid);
     if (access(hist,F_OK)!=0) {
@@ -307,8 +373,11 @@ void *thread_installer_worker(void *arg)
     p=strrchr(pkg_path,'/'); bn=p?p+1:pkg_path;
     strncpy(base,bn,sizeof(base)-1); base[sizeof(base)-1]='\0';
 
+    pthread_mutex_lock(&g_install_mutex);
+
     pkg_log("Worker: Starting install for %s",base);
-    chmod(pkg_path,0777);
+    if (strncmp(pkg_path, "http://", 7) != 0 && strncmp(pkg_path, "https://", 8) != 0)
+        chmod(pkg_path,0777);
     pkg_log("Loading AppInst Module...");
     sceSysmoduleLoadModule(0x80A);
     sceAppInstUtilInitialize();
@@ -321,6 +390,8 @@ void *thread_installer_worker(void *arg)
     else { pkg_log("Install Failed: Error 0x%X",rc); notify_system("Install Failed: 0x%X",rc); }
     sceAppInstUtilTerminate();
     sceSysmoduleUnloadModule(0x80A);
+
+    pthread_mutex_unlock(&g_install_mutex);
     free(pkg_path);
     return NULL;
 }

@@ -38,24 +38,27 @@ typedef struct {
 } game_info_t;
 
 /* ----------------------------------------------------------
- * Library entry layout (recovered from refresh_library / handle_client)
- *
- * Each entry is 0x4be bytes.  g_library holds up to 200 entries.
- * Field offsets are relative to the start of an entry.
- *
- *  +0x000  titleId[0x20]          (g_library + n*0x4be + 0x000)
- *  +0x020  <padding to 0x4a5>
- *  +0x4a5  titleName[0x80]        (offset 0x2d1730 in global = base+0x000)
- *          wait — refresh_library stores:
- *            base+lVar5+0x000    = titleId   strncpy 0x1f
- *            base+lVar5+0x4a5    = contentVersion
- *            base+lVar5+0x4a0    = type "PS5" / "PS4"
- *            base+lVar5+0x4bd    = exists flag (bool)
- *            base+lVar5+0x2d1bc5 = fullPath  snprintf "/user/app/%s"
- *  The structure is large; we expose the direct globals instead.
+ * Library entry.  g_library holds up to 200 entries.
  * ---------------------------------------------------------- */
 #define LIBRARY_MAX_ENTRIES  200
-#define LIBRARY_ENTRY_STRIDE 0x4be
+
+typedef struct {
+    char titleId[0x20];
+    char titleName[0x100];
+    char contentVersion[0x10];
+    char regionCode[5];
+    char type[4];          /* "PS5" or "PS4" */
+    char fullPath[0x400];
+    char exists;           /* 1 when the title is present on disk */
+} library_entry_t;
+
+#define PATH_CACHE_SLOTS  512
+#define PATH_CACHE_PATH   0x420
+
+typedef struct {
+    char path[PATH_CACHE_PATH];
+    char valid;
+} path_cache_entry_t;
 
 /* ----------------------------------------------------------
  * Sentinel game entry (from [SentinelGames] config section)
@@ -92,6 +95,7 @@ extern bool g_sentinel_enabled;     /* [Sentinel] EnableSentinel           */
 extern bool g_sentinel_fast_resume; /* [Sentinel] FastResume               */
 extern bool g_sentinel_debug_notify;/* [Sentinel] ShowDebugNotify          */
 extern int  g_sentinel_default_delay;/* [Sentinel] DefaultDelay (ms)       */
+extern int  g_sentinel_resume_delay; /* [Sentinel] ResumeDelay (ms)        */
 
 /* Whitelist / blacklist / game arrays */
 #define MAX_WHITELIST    50
@@ -130,6 +134,8 @@ extern pthread_t     g_tid_webserver; /* web server thread handle           */
 extern pthread_mutex_t g_sentinel_mutex;
 extern pthread_mutex_t g_lib_mutex;
 extern pthread_mutex_t g_stats_mutex;
+extern pthread_mutex_t g_config_mutex;
+extern pthread_mutex_t g_session_mutex;
 
 /* ----------------------------------------------------------
  * Sentinel state (protected by g_sentinel_mutex)
@@ -144,7 +150,7 @@ extern char g_in_rest_mode;            /* console in rest/suspend mode     */
 /* ----------------------------------------------------------
  * Library / stats
  * ---------------------------------------------------------- */
-extern char g_library[LIBRARY_MAX_ENTRIES * LIBRARY_ENTRY_STRIDE];
+extern library_entry_t g_library[LIBRARY_MAX_ENTRIES];
 extern int  g_lib_count;   /* total entries in g_library   */
 extern int  g_stat_total;
 extern int  g_stat_ps5;
@@ -182,16 +188,9 @@ extern char *SCAN_PATHS[];  /* default scan paths (NULL-terminated)         */
 extern char g_session_installed[200][0x20]; /* title IDs installed this boot */
 
 /* ----------------------------------------------------------
- * DB patch helper
- * ---------------------------------------------------------- */
-extern int   user_table_count;
-extern char  user_tables[10][0x100];
-
-/* ----------------------------------------------------------
  * Path-cache for processed paths (avoids re-processing)
- * Layout: [path_string 0x420 bytes][valid_byte 1 byte] * 512 slots
  * ---------------------------------------------------------- */
-extern char cache[512 * 0x421];
+extern path_cache_entry_t path_cache[PATH_CACHE_SLOTS];
 
 /* ----------------------------------------------------------
  * Scan-path sentinel data (recovered from thread_sentinel_logic)

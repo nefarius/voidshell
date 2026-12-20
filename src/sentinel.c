@@ -56,7 +56,7 @@
  * Global sentinel state (definitions)
  * ---------------------------------------------------------- */
 char g_s_current_id[0x20]  = {0};
-int  g_s_current_state     = 0;
+int  g_s_current_state     = STATE_MENU;
 int  g_s_is_resume_event   = 0;
 int  g_s_in_control_center = 0;
 char g_sentinel_override   = 0;
@@ -247,7 +247,11 @@ void *thread_klog_monitor(void *arg)
             continue;
 
         nread = read(klog_fd, read_buf, sizeof(read_buf) - 1);
-        if (nread < 1) break;
+        if (nread < 1) {
+            if (nread < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+                continue;
+            break;
+        }
 
         for (i = 0; i < (int)nread; i++) {
             if (read_buf[i] == '\n') {
@@ -358,7 +362,7 @@ void *thread_sentinel_logic(void *arg)
 
     sceKernelUsleep(5000000);
 
-    rc = init_kernel_offsets();
+    rc = (g_sysentvec != 0);
     if (!rc) {
         log_startup("SENTINEL: Kernel init failed. Thread exiting.");
         return NULL;
@@ -380,8 +384,8 @@ void *thread_sentinel_logic(void *arg)
             return NULL;
 
         if (g_paused || !g_sentinel_enabled) {
-            /* While paused: ensure kstuff is ON */
-            if (!kstuff_was_disabled) {
+            /* While paused: ensure kstuff is ON, once */
+            if (kstuff_was_disabled) {
                 if (g_sysentvec) {
                     cur_val = (short)kernel_getshort(g_sysentvec + 0x0E);
                     if (cur_val != (short)KSTUFF_ON) {
@@ -391,15 +395,15 @@ void *thread_sentinel_logic(void *arg)
                     }
                 }
                 log_debug("SENTINEL: Paused (Kstuff Forced ON)");
+                kstuff_was_disabled = 0;
             }
             sceKernelUsleep(1000000);
-            kstuff_was_disabled = 0;
             continue;
         }
 
         if (g_sentinel_override) {
-            /* Override: force kstuff ON */
-            if (!kstuff_was_disabled) {
+            /* Override: force kstuff ON, once */
+            if (kstuff_was_disabled) {
                 if (g_sysentvec) {
                     cur_val = (short)kernel_getshort(g_sysentvec + 0x0E);
                     if (cur_val != (short)KSTUFF_ON) {
@@ -408,9 +412,9 @@ void *thread_sentinel_logic(void *arg)
                     }
                 }
                 notify_system("System Secured (kstuff ON)");
+                kstuff_was_disabled = 0;
             }
             sceKernelUsleep(1000000);
-            kstuff_was_disabled = 0;
             continue;
         }
 
@@ -419,26 +423,21 @@ void *thread_sentinel_logic(void *arg)
         cur_state  = g_s_current_state;
         is_resume  = g_s_is_resume_event;
         strncpy(cur_id, g_s_current_id, sizeof(cur_id));
-        pthread_mutex_unlock(&g_sentinel_mutex);
+        {
+            int in_cc = g_s_in_control_center;
+            pthread_mutex_unlock(&g_sentinel_mutex);
 
-        /* No state change — nothing to do */
-        if (memcmp(&cur_state, prev_state_str, 4) == 0 &&
-            strcmp(cur_id, prev_id) == 0) {
-            sceKernelUsleep(100000);
-            continue;
-        }
-
-        /* Detect app close (MENU state, known previous game, not in control centre) */
-        if (!kstuff_was_disabled && cur_state == STATE_MENU && cur_id[0] != '\0' &&
-            !g_s_in_control_center) {
-            if (app_close_counter < 9) {
-                app_close_counter++;
-            } else {
-                /* Verify the big app is still the same game */
-                char check_tid[0x20] = {0};
-                app_close_counter = 0;
-                if (get_running_app_title(check_tid, sizeof(check_tid)) == 1) {
-                    if (strncmp(check_tid, cur_id, 9) != 0) {
+            /* Detect app close even when the tracked state has not changed */
+            if (cur_state == STATE_MENU && cur_id[0] != '\0' && !in_cc) {
+                if (app_close_counter < 9) {
+                    app_close_counter++;
+                } else {
+                    char check_tid[0x20] = {0};
+                    int running_rc;
+                    app_close_counter = 0;
+                    running_rc = get_running_app_title(check_tid, sizeof(check_tid));
+                    if (running_rc == 0 ||
+                        (running_rc == 1 && strncmp(check_tid, cur_id, 9) != 0)) {
                         log_debug("SENTINEL: App Close Detected (%s). Resetting ID.", cur_id);
                         pthread_mutex_lock(&g_sentinel_mutex);
                         g_s_current_id[0] = '\0';
@@ -446,9 +445,16 @@ void *thread_sentinel_logic(void *arg)
                         cur_id[0] = '\0';
                     }
                 }
+            } else {
+                app_close_counter = 0;
             }
-        } else {
-            app_close_counter = 0;
+        }
+
+        /* No state change — nothing else to do */
+        if (memcmp(&cur_state, prev_state_str, 4) == 0 &&
+            strcmp(cur_id, prev_id) == 0) {
+            sceKernelUsleep(100000);
+            continue;
         }
 
         /* MENU state: ensure kstuff is ON */
@@ -489,7 +495,7 @@ void *thread_sentinel_logic(void *arg)
             /* Non-whitelisted game: wait then disable kstuff */
             if (!kstuff_was_disabled) {
                 if (is_resume && g_sentinel_fast_resume) {
-                    delay_ms = 3000;
+                    delay_ms = g_sentinel_resume_delay;
                     log_debug("State: %s (Resume) - Waiting %dms", cur_id, delay_ms);
                 } else {
                     delay_ms = get_sentinel_delay(cur_id);
@@ -499,35 +505,8 @@ void *thread_sentinel_logic(void *arg)
                 if (g_sentinel_debug_notify)
                     notify_system("%s: Pausing kstuff in %d seconds", cur_id, delay_ms / 1000);
 
-                /* Wait with interrupt detection */
-                {
-                    int   ticks = delay_ms / 100;
-                    int   j;
-                    int   interrupted = 0;
-                    int   st2;
-
-                    if (ticks < 1) ticks = 1;
-
-                    sceKernelUsleep(100000);
-                    pthread_mutex_lock(&g_sentinel_mutex);
-                    st2 = g_s_current_state;
-                    pthread_mutex_unlock(&g_sentinel_mutex);
-
-                    if (st2 != STATE_GAME || g_sentinel_override) {
-                        interrupted = 1;
-                    } else {
-                        for (j = 1; j < ticks; j++) {
-                            if (g_sentinel_override) { interrupted = 1; break; }
-                            sceKernelUsleep(100000);
-                            pthread_mutex_lock(&g_sentinel_mutex);
-                            st2 = g_s_current_state;
-                            pthread_mutex_unlock(&g_sentinel_mutex);
-                            if (st2 != STATE_GAME) { interrupted = 1; break; }
-                        }
-                    }
-
-                    if (interrupted) goto update_prev;
-                }
+                if (!smart_wait(delay_ms))
+                    goto update_prev;
 
                 /* Disable kstuff */
                 if (g_sysentvec) {
@@ -667,15 +646,22 @@ int kill_process(int pid)
  * ============================================================
  * Spawn thread_repair_worker in a detached thread with 1 MB stack.
  */
+static volatile int g_repair_in_progress = 0;
+
 void trigger_repair(void)
 {
     pthread_t      tid;
     pthread_attr_t attr;
 
+    if (__sync_lock_test_and_set(&g_repair_in_progress, 1))
+        return;
+
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 0x100000);
-    pthread_create(&tid, &attr, thread_repair_worker, NULL);
-    pthread_detach(tid);
+    if (pthread_create(&tid, &attr, thread_repair_worker, NULL) != 0)
+        g_repair_in_progress = 0;
+    else
+        pthread_detach(tid);
     pthread_attr_destroy(&attr);
 }
 
@@ -719,13 +705,25 @@ void *thread_repair_worker(void *arg)
     pthread_mutex_unlock(&g_sentinel_mutex);
 
     /* Allocate work buffers */
-    char *appmeta_path = malloc(0x400);
-    char *icon_appmeta = malloc(0x400);
-    char *snd_appmeta  = malloc(0x400);
-    char *pic_appmeta  = malloc(0x400);
-    char *icon_app     = malloc(0x400);
-    char *pic_app      = malloc(0x400);
-    char *snd_app      = malloc(0x400);
+    char *appmeta_path = NULL;
+    char *icon_appmeta = NULL;
+    char *snd_appmeta  = NULL;
+    char *pic_appmeta  = NULL;
+    char *icon_app     = NULL;
+    char *pic_app      = NULL;
+    char *snd_app      = NULL;
+
+    appmeta_path = malloc(0x400);
+    icon_appmeta = malloc(0x400);
+    snd_appmeta  = malloc(0x400);
+    pic_appmeta  = malloc(0x400);
+    icon_app     = malloc(0x400);
+    pic_app      = malloc(0x400);
+    snd_app      = malloc(0x400);
+
+    if (!appmeta_path || !icon_appmeta || !snd_appmeta || !pic_appmeta ||
+        !icon_app || !pic_app || !snd_app)
+        goto cleanup;
 
     dir = opendir("/user/app");
     if (!dir) goto cleanup;
@@ -788,5 +786,6 @@ cleanup:
         respring_shell();
 
     g_cmd_rescan = 1;
+    g_repair_in_progress = 0;
     return NULL;
 }

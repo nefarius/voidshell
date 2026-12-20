@@ -448,86 +448,81 @@ void refresh_library(void)
 {
     DIR           *dir;
     struct dirent *entry;
-    typedef struct {
-        char titleId[0x20];
-        char titleName[0x100];
-        char contentVersion[0x10];
-        char regionCode[5];
-    } GI;
-    GI   gi;
+    game_info_t gi;
     long idx = 0;
 
     pthread_mutex_lock(&g_lib_mutex);
+
+    memset(g_library, 0, sizeof(g_library));
+    g_stat_ps5 = 0;
+    g_stat_ps4 = 0;
 
     /* Scan /user/app/ for PS5 (PPSA) and PS4 (CUSA) apps */
     dir = opendir("/user/app");
     if (dir) {
         while ((entry = readdir(dir)) != NULL && idx < LIBRARY_MAX_ENTRIES) {
             char app_path[1024];
-            long stride = idx * LIBRARY_ENTRY_STRIDE;
+            library_entry_t *slot = &g_library[idx];
+            int is_ps5;
 
             if (entry->d_name[0] == '.') continue;
             if (strncmp(entry->d_name, "PPSA", 4) != 0 &&
                 strncmp(entry->d_name, "CUSA", 4) != 0)
                 continue;
 
+            is_ps5 = (strncmp(entry->d_name, "PPSA", 4) == 0);
             snprintf(app_path, sizeof(app_path), "/user/app/%s", entry->d_name);
 
             memset(&gi, 0, sizeof(gi));
             if (get_game_info_extended(app_path, &gi) != 0) {
-                strncpy(g_library + stride,          entry->d_name, 0x1f);
-                strncpy(g_library + stride + 0x2d0,  entry->d_name, 0x7f);
-                strncpy(g_library + stride + 0x4a5,  "01.00",       0xf);
-                memcpy (g_library + stride + 0x4a0,  "PS5", 4);
+                strncpy(slot->titleId, entry->d_name, sizeof(slot->titleId) - 1);
+                strncpy(slot->titleName, entry->d_name, sizeof(slot->titleName) - 1);
+                strncpy(slot->contentVersion, "01.00", sizeof(slot->contentVersion) - 1);
             } else {
-                strncpy(g_library + stride,          gi.titleId,    0x1f);
-                strncpy(g_library + stride + 0x2d0,  gi.titleName,  0x7f);
-                strncpy(g_library + stride + 0x4a5,  gi.contentVersion, 0xf);
-                strncpy(g_library + stride + 0x4b5,  gi.regionCode, 4);
-                memcpy (g_library + stride + 0x4a0,
-                        (strncmp(entry->d_name,"PPSA",4)==0) ? "PS5" : "PS4", 4);
+                strncpy(slot->titleId, gi.titleId, sizeof(slot->titleId) - 1);
+                strncpy(slot->titleName, gi.titleName, sizeof(slot->titleName) - 1);
+                strncpy(slot->contentVersion, gi.contentVersion, sizeof(slot->contentVersion) - 1);
+                strncpy(slot->regionCode, gi.regionCode, sizeof(slot->regionCode) - 1);
             }
-            /* Full app path */
-            snprintf(g_library + stride + 0x480, 0x400,
-                     "/user/app/%s", entry->d_name);
-            g_library[stride + 0x4bd] = 1; /* exists flag */
+            memcpy(slot->type, is_ps5 ? "PS5" : "PS4", 4);
+            snprintf(slot->fullPath, sizeof(slot->fullPath), "/user/app/%s", entry->d_name);
+            slot->exists = 1;
 
+            if (is_ps5) g_stat_ps5++;
+            else        g_stat_ps4++;
             idx++;
         }
         closedir(dir);
     }
 
-    g_lib_count = g_stat_ps5 = (int)idx;
-
     /* Scan /user/appmeta/ for additional entries (homebrew installed via appmeta) */
-    int ps4_count = 0;
     dir = opendir("/user/appmeta");
     if (dir) {
         while ((entry = readdir(dir)) != NULL && idx < LIBRARY_MAX_ENTRIES) {
-            long stride = idx * LIBRARY_ENTRY_STRIDE;
+            library_entry_t *slot = &g_library[idx];
 
             if (entry->d_name[0] == '.') continue;
             if (strncmp(entry->d_name, "NPXS", 4) != 0 &&
                 strncmp(entry->d_name, "PPSB", 4) != 0)
                 continue;
 
-            strncpy(g_library + stride,         entry->d_name, 0x1f);
-            memcpy (g_library + stride + 0x4a0, "PS4", 4);
-            strncpy(g_library + stride + 0x2d0, entry->d_name, 0x7f);
-            strncpy(g_library + stride + 0x4a5, "01.00",       0xf);
-            strncpy(g_library + stride + 0x4b5, entry->d_name, 4);
-            snprintf(g_library + stride + 0x480, 0x400,
+            strncpy(slot->titleId, entry->d_name, sizeof(slot->titleId) - 1);
+            memcpy(slot->type, "PS4", 4);
+            strncpy(slot->titleName, entry->d_name, sizeof(slot->titleName) - 1);
+            strncpy(slot->contentVersion, "01.00", sizeof(slot->contentVersion) - 1);
+            strncpy(slot->regionCode, entry->d_name, 4);
+            slot->regionCode[4] = '\0';
+            snprintf(slot->fullPath, sizeof(slot->fullPath),
                      "/user/appmeta/%s", entry->d_name);
-            g_library[stride + 0x4bd] = 1;
+            slot->exists = 1;
 
-            ps4_count++;
+            g_stat_ps4++;
             idx++;
         }
         closedir(dir);
     }
 
     g_lib_count = g_stat_total = (int)idx;
-    g_stat_ps4  = ps4_count;
 
     pthread_mutex_unlock(&g_lib_mutex);
 }
@@ -543,13 +538,7 @@ void process_path(const char *dir_path)
     DIR           *dir;
     struct dirent *entry;
     char           app_path[1024];
-    typedef struct {
-        char titleId[0x20];
-        char titleName[0x100];
-        char contentVersion[0x10];
-        char regionCode[5];
-    } GI;
-    GI gi;
+    game_info_t gi;
 
     if (g_security_trip) return;
 
@@ -573,9 +562,9 @@ void process_path(const char *dir_path)
             continue;
 
         /* Check path cache */
-        for (ci = 0; ci < 512; ci++) {
-            if (cache[ci * 0x421 + 0x420] != 0 &&
-                strcmp(cache + ci * 0x421, app_path) == 0) {
+        for (ci = 0; ci < PATH_CACHE_SLOTS; ci++) {
+            if (path_cache[ci].valid != 0 &&
+                strcmp(path_cache[ci].path, app_path) == 0) {
                 in_cache = 1;
 
                 /* Already cached: check if still mounted; if so, do DB patch only */
@@ -603,10 +592,11 @@ void process_path(const char *dir_path)
         mount_and_install(app_path, gi.titleId, gi.titleName, already_installed);
 
         /* Add to cache */
-        for (ci = 0; ci < 512; ci++) {
-            if (cache[ci * 0x421 + 0x420] == 0) {
-                strncpy(cache + ci * 0x421, app_path, 0x400);
-                cache[ci * 0x421 + 0x420] = 1;
+        for (ci = 0; ci < PATH_CACHE_SLOTS; ci++) {
+            if (path_cache[ci].valid == 0) {
+                strncpy(path_cache[ci].path, app_path, PATH_CACHE_PATH - 1);
+                path_cache[ci].path[PATH_CACHE_PATH - 1] = '\0';
+                path_cache[ci].valid = 1;
                 break;
             }
         }
@@ -686,7 +676,7 @@ int send_payload(const char *filename)
 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
-    addr.sin_port        = htons(0x3D23); /* 15651 */
+    addr.sin_port        = htons(ELFLDR_PORT);
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
 
     rc = connect(sock, (struct sockaddr *)&addr, sizeof(addr));
@@ -1039,12 +1029,12 @@ void handle_client(int sock)
 
         pos += snprintf(json, 0x20000, "{\"games\":[");
         for (int i = 0; i < g_lib_count && pos < 0x1F400; i++) {
-            long stride = (long)i * LIBRARY_ENTRY_STRIDE;
+            const library_entry_t *slot = &g_library[i];
             char esc_name[512];
             const char *exists_str;
 
-            json_escape(esc_name, g_library + stride, sizeof(esc_name));
-            exists_str = g_library[stride + 0x4bd] ? "true" : "false";
+            json_escape(esc_name, slot->titleName, sizeof(esc_name));
+            exists_str = slot->exists ? "true" : "false";
 
             if (i > 0)
                 pos += snprintf(json + pos, 0x20000 - pos, ",");
@@ -1052,11 +1042,11 @@ void handle_client(int sock)
             pos += snprintf(json + pos, 0x20000 - pos,
                             "{\"id\":\"%s\",\"name\":\"%s\",\"type\":\"%s\","
                             "\"version\":\"%s\",\"region\":\"%s\",\"exists\":%s}",
-                            g_library + stride,
+                            slot->titleId,
                             esc_name,
-                            g_library + stride + 0x4a0,
-                            g_library + stride + 0x4a5,
-                            g_library + stride + 0x4b5,
+                            slot->type,
+                            slot->contentVersion,
+                            slot->regionCode,
                             exists_str);
         }
         pos += snprintf(json + pos, 0x20000 - pos, "]}");
@@ -1191,12 +1181,16 @@ void handle_client(int sock)
         char *body = strstr(request, "\r\n\r\n");
         if (body) {
             body += 4;
-            FILE *fp = fopen("/data/voidshell/config.ini", "w");
+            FILE *fp;
+            pthread_mutex_lock(&g_config_mutex);
+            fp = fopen("/data/voidshell/config.ini", "w");
             if (fp) {
                 fwrite(body, 1, strlen(body), fp);
                 fclose(fp);
-                load_config();
             }
+            pthread_mutex_unlock(&g_config_mutex);
+            if (fp)
+                load_config();
         }
         send_response(sock, "application/json", "{\"status\":\"ok\"}", 15, 1);
         goto done;
@@ -1345,6 +1339,7 @@ void handle_client(int sock)
         int    pos  = 0, i;
 
         if (!json) goto done;
+        pthread_mutex_lock(&g_session_mutex);
         pos = snprintf(json, 0x4000,
                        "{\"count\":%d,\"installed\":[", g_session_count);
         for (i = 0; i < g_session_count && i < 200; i++) {
@@ -1353,6 +1348,7 @@ void handle_client(int sock)
                             "\"%s\"", g_session_installed[i]);
         }
         pos += snprintf(json + pos, 0x4000 - pos, "]}");
+        pthread_mutex_unlock(&g_session_mutex);
         send_response(sock, "application/json", json, pos, 1);
         free(json);
         goto done;

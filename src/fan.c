@@ -41,7 +41,12 @@ void apply_fan_control(void)
 
     /* Zero the entire buffer, then set byte[0] = target temperature */
     memset(buf, 0, sizeof(buf));
-    buf[0] = (char)g_fan_target_temp;
+    {
+        int temp = g_fan_target_temp;
+        if (temp < 40) temp = 40;
+        if (temp > 85) temp = 85;
+        buf[0] = (char)temp;
+    }
 
     ioctl(fd, ICC_FAN_IOCTL, buf);
     close(fd);

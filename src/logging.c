@@ -7,11 +7,8 @@
  *   debug.log   writes:  "[HH:MM:SS] <message>\n"
  *   startup.log writes:  "[HH:MM:SS] STARTUP: <message>\n"
  *
- * The logs directory is created unconditionally on every call (safe if it
- * already exists — mkdir returns EEXIST which is ignored).
- *
- * After writing, fsync() is called on the file descriptor so the data is
- * visible immediately even if the process is killed shortly after.
+ * debug.log is rotated to debug.log.1 once it reaches 256 KB.
+ * log_startup() still fsyncs; log_debug() only fflush()es.
  */
 
 #include "logging.h"
@@ -21,80 +18,95 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <pthread.h>
+#include <string.h>
 
-#define LOGS_DIR   "/data/voidshell/logs"
-#define DEBUG_LOG  LOGS_DIR "/debug.log"
+#define LOGS_DIR    "/data/voidshell/logs"
+#define DEBUG_LOG   LOGS_DIR "/debug.log"
+#define DEBUG_LOG_1 LOGS_DIR "/debug.log.1"
 #define STARTUP_LOG LOGS_DIR "/startup.log"
+#define DEBUG_LOG_MAX_BYTES (256 * 1024)
 
-/* ------------------------------------------------------------------ */
+static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_logs_dir_ready = 0;
 
-void log_debug(const char *fmt, ...)
+static void ensure_logs_dir(void)
+{
+    if (g_logs_dir_ready)
+        return;
+    mkdir(LOGS_DIR, 0777);
+    g_logs_dir_ready = 1;
+}
+
+static void rotate_debug_log_if_needed(void)
+{
+    struct stat st;
+    if (stat(DEBUG_LOG, &st) != 0)
+        return;
+    if (st.st_size < DEBUG_LOG_MAX_BYTES)
+        return;
+    unlink(DEBUG_LOG_1);
+    rename(DEBUG_LOG, DEBUG_LOG_1);
+}
+
+static void write_log_line(const char *path, const char *prefix,
+                           const char *fmt, va_list ap, int do_fsync)
 {
     char timebuf[64];
     time_t now;
+    struct tm tm_buf;
     struct tm *tm_info;
     FILE *fp;
-    va_list ap;
     int fd;
 
-    mkdir(LOGS_DIR, 0777);
+    ensure_logs_dir();
 
-    fp = fopen(DEBUG_LOG, "a");
+    fp = fopen(path, "a");
     if (!fp)
         return;
 
     now     = time(NULL);
-    tm_info = localtime(&now);
-    strftime(timebuf, sizeof(timebuf), "%H:%M:%S", tm_info);
+    tm_info = localtime_r(&now, &tm_buf);
+    if (tm_info)
+        strftime(timebuf, sizeof(timebuf), "%H:%M:%S", tm_info);
+    else
+        snprintf(timebuf, sizeof(timebuf), "??:??:??");
 
     fprintf(fp, "[%s] ", timebuf);
+    if (prefix)
+        fputs(prefix, fp);
 
-    va_start(ap, fmt);
     vfprintf(fp, fmt, ap);
-    va_end(ap);
-
     fputc('\n', fp);
     fflush(fp);
 
-    /* Ensure data reaches storage before returning */
-    fd = fileno(fp);
-    fsync(fd);
+    if (do_fsync) {
+        fd = fileno(fp);
+        fsync(fd);
+    }
 
     fclose(fp);
 }
 
-/* ------------------------------------------------------------------ */
+void log_debug(const char *fmt, ...)
+{
+    va_list ap;
+
+    pthread_mutex_lock(&g_log_mutex);
+    rotate_debug_log_if_needed();
+    va_start(ap, fmt);
+    write_log_line(DEBUG_LOG, NULL, fmt, ap, 0);
+    va_end(ap);
+    pthread_mutex_unlock(&g_log_mutex);
+}
 
 void log_startup(const char *fmt, ...)
 {
-    char timebuf[64];
-    time_t now;
-    struct tm *tm_info;
-    FILE *fp;
     va_list ap;
-    int fd;
 
-    mkdir(LOGS_DIR, 0777);
-
-    fp = fopen(STARTUP_LOG, "a");
-    if (!fp)
-        return;
-
-    now     = time(NULL);
-    tm_info = localtime(&now);
-    strftime(timebuf, sizeof(timebuf), "%H:%M:%S", tm_info);
-
-    fprintf(fp, "[%s] STARTUP: ", timebuf);
-
+    pthread_mutex_lock(&g_log_mutex);
     va_start(ap, fmt);
-    vfprintf(fp, fmt, ap);
+    write_log_line(STARTUP_LOG, "STARTUP: ", fmt, ap, 1);
     va_end(ap);
-
-    fputc('\n', fp);
-    fflush(fp);
-
-    fd = fileno(fp);
-    fsync(fd);
-
-    fclose(fp);
+    pthread_mutex_unlock(&g_log_mutex);
 }

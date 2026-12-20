@@ -7,7 +7,6 @@
  *   sentinel.c : g_s_current_*, g_sentinel_override, g_in_rest_mode
  *   kernel.c   : g_sysentvec, g_sysentvec_ps4, f_sceNotificationSend
  *   webserver.c: g_pkg_status_log, g_pkg_list_json
- *   install.c  : user_table_count, user_tables
  */
 
 #include "types.h"
@@ -28,9 +27,11 @@ char          g_ip_address[0x20]    = "127.0.0.1";
 /* ----------------------------------------------------------
  * Mutexes and thread handles
  * ---------------------------------------------------------- */
-pthread_mutex_t g_lib_mutex;
-pthread_mutex_t g_sentinel_mutex;
-pthread_mutex_t g_stats_mutex;
+pthread_mutex_t g_lib_mutex      = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_sentinel_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_stats_mutex    = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_config_mutex   = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_session_mutex  = PTHREAD_MUTEX_INITIALIZER;
 pthread_t       g_tid_webserver;
 
 /* ----------------------------------------------------------
@@ -50,17 +51,13 @@ char g_security_trip               = 0;
 /* ----------------------------------------------------------
  * Library (populated by refresh_library in webserver.c)
  * ---------------------------------------------------------- */
-char g_library[LIBRARY_MAX_ENTRIES * LIBRARY_ENTRY_STRIDE];
+library_entry_t g_library[LIBRARY_MAX_ENTRIES];
 int  g_lib_count  = 0;
 int  g_stat_total = 0;
 int  g_stat_ps5   = 0;
 int  g_stat_ps4   = 0;
 
-/* ----------------------------------------------------------
- * Path cache (512 slots × 0x421 bytes each)
- * Layout: [path_string 0x420 bytes][valid_byte 1 byte]
- * ---------------------------------------------------------- */
-char cache[512 * 0x421];
+path_cache_entry_t path_cache[PATH_CACHE_SLOTS];
 
 /* ----------------------------------------------------------
  * KERNEL_ADDRESS_DATA_BASE
