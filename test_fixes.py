@@ -484,13 +484,14 @@ class MockHandler(BaseHTTPRequestHandler):
             if not tid or not re.fullmatch(r"[A-Za-z0-9]+", tid) or len(tid) > 30:
                 self._json({"status": "error", "confirmed": False, "error": "invalid title id"}, 400)
                 return
-            if wait not in ("0", "1", "true", "false", "TRUE", "FALSE"):
+            wait_key = wait.lower()
+            if wait_key not in ("0", "1", "true", "false"):
                 self._json({"status": "error", "confirmed": False, "error": "invalid query parameter"}, 400)
                 return
             if timeout_raw is not None and not re.fullmatch(r"[0-9]+", timeout_raw):
                 self._json({"status": "error", "confirmed": False, "error": "invalid query parameter"}, 400)
                 return
-            if wait in ("0", "false", "FALSE"):
+            if wait_key in ("0", "false"):
                 self._json({"status": "ok"})
                 return
             if tid == "PPSA00001":

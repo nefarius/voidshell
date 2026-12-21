@@ -59,16 +59,20 @@ static int parse_timeout_value(const char *value, int *timeout_out)
     }
     errno = 0;
     n = strtol(value, &end, 10);
-    if (errno != 0 || end == value || (end && *end != '\0') || n < 0 || n > INT_MAX)
+    if (end == value || (end && *end != '\0') || n < 0)
         return -1;
+    /* Digit strings that overflow long still clamp to the documented maximum. */
+    if (errno == ERANGE || n > LAUNCH_MAX_TIMEOUT_MS)
+        n = LAUNCH_MAX_TIMEOUT_MS;
     *timeout_out = clamp_timeout_ms((int)n);
     return 0;
 }
 
 int launch_parse_query(const char *query, int *wait_out, int *timeout_ms_out)
 {
-    char wait_val[16];
-    char timeout_val[16];
+    /* Query strings are capped at 255 bytes, so these buffers cannot truncate. */
+    char wait_val[256];
+    char timeout_val[256];
     int wait = 0;
     int timeout_ms = LAUNCH_DEFAULT_TIMEOUT_MS;
 
@@ -157,6 +161,7 @@ void launch_sync(const char *title_id, int timeout_ms, const launch_ops_t *ops,
     if (ops->should_stop()) {
         result->outcome = LAUNCH_ABORTED;
         result->error = "shutting down";
+        observe_running(ops, result);
         fill_elapsed(result, ops, start);
         return;
     }

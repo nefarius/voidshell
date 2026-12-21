@@ -392,6 +392,7 @@ struct fake_launch {
     int polls_before_up;
     int polls;
     int stop_after_polls;
+    int stop_now;
     long long now;
     char running[0x20];
 };
@@ -441,6 +442,8 @@ static long long launch_fake_now(void)
 
 static int launch_fake_stop(void)
 {
+    if (g_launch_fake.stop_now)
+        return 1;
     return g_launch_fake.stop_after_polls > 0 && g_launch_fake.polls >= g_launch_fake.stop_after_polls;
 }
 
@@ -484,6 +487,11 @@ static void test_launch(void)
           timeout_ms == LAUNCH_MIN_TIMEOUT_MS, "timeout_ms below the minimum is clamped");
     CHECK(launch_parse_query("timeout_ms=99999", &wait, &timeout_ms) == 0 &&
           timeout_ms == LAUNCH_MAX_TIMEOUT_MS, "timeout_ms above the maximum is clamped");
+    CHECK(launch_parse_query("timeout_ms=9999999999", &wait, &timeout_ms) == 0 &&
+          timeout_ms == LAUNCH_MAX_TIMEOUT_MS, "timeout_ms above INT_MAX is clamped");
+    CHECK(launch_parse_query("timeout_ms=000000000000000500", &wait, &timeout_ms) == 0 &&
+          timeout_ms == LAUNCH_MIN_TIMEOUT_MS, "long zero-padded timeout_ms is not truncated");
+    CHECK(launch_parse_query("wait=True", &wait, &timeout_ms) == 0 && wait == 1, "wait=True is sync");
     CHECK(launch_parse_query("timeout_ms=-1", &wait, &timeout_ms) != 0, "negative timeout_ms is invalid");
     CHECK(launch_parse_query("timeout_ms=abc", &wait, &timeout_ms) != 0, "non-numeric timeout_ms is invalid");
 
@@ -562,6 +570,16 @@ static void test_launch(void)
     ops = launch_fake_ops();
     launch_sync("PPSA99575", 10000, &ops, &result);
     CHECK(result.outcome == LAUNCH_ABORTED && !result.confirmed, "shutdown aborts a waiting launch");
+
+    reset_launch_fake();
+    g_launch_fake.stop_now = 1;
+    g_launch_fake.running_mode = -1;
+    ops = launch_fake_ops();
+    launch_sync("PPSA99575", 10000, &ops, &result);
+    n = launch_format_json(&result, json, sizeof(json));
+    CHECK(result.outcome == LAUNCH_ABORTED && result.running_known < 0 &&
+          n > 0 && strstr(json, "\"running_app\":null"),
+          "immediate shutdown observes running_app instead of reporting none");
 
     reset_launch_fake();
     g_launch_fake.launch_rc = -5;
