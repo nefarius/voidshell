@@ -16,7 +16,7 @@
  *   POST /api/send_payload -> send ELF payload to 127.0.0.1:9021
  *   GET  /api/processes    -> JSON: running processes (pid, name)
  *   POST /api/kill         -> SIGKILL the process whose pid is the body
- *   POST /api/launch       -> set g_cmd_launch_id
+ *   POST /api/launch       -> queue g_cmd_launch_id, or wait=1 to confirm
  *   POST /api/rescan       -> set g_cmd_rescan
  *   POST /api/pause        -> toggle g_paused
  *   POST /api/repair       -> trigger_repair()
@@ -47,6 +47,7 @@
 #include "image_mount.h"
 #include "main.h"
 #include "ps5_sdk.h"
+#include "launch.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -650,11 +651,18 @@ void scan_all_paths(void)
 }
 
 /* ============================================================
- * execute_launch  (addr 0x102830)
+ * launch_app_ps5
  * ============================================================
- * Launch a title ID via sceSystemServiceLaunchApp.
+ * Launch a title ID via sceSystemServiceLaunchApp. The mutex keeps the
+ * async main-loop path and a wait=1 worker from calling the SDK together.
  */
-void execute_launch(const char *title_id)
+static pthread_mutex_t g_launch_sdk_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_launch_mutex     = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t       g_launch_tid;
+static int             g_launch_busy;
+static int             g_launch_joinable;
+
+int launch_app_ps5(const char *title_id, unsigned int user_id)
 {
     struct {
         unsigned int size;     /* 0x20 */
@@ -662,15 +670,131 @@ void execute_launch(const char *title_id)
         unsigned char pad[16];
         unsigned long long reserved;
     } params;
-    unsigned int uid = 0;
-
-    sceUserServiceGetForegroundUser((int *)&uid);
+    int rc;
 
     memset(&params, 0, sizeof(params));
     params.size    = 0x20;
-    params.user_id = uid;
+    params.user_id = user_id;
 
-    sceSystemServiceLaunchApp(title_id, NULL, &params);
+    pthread_mutex_lock(&g_launch_sdk_mutex);
+    rc = sceSystemServiceLaunchApp(title_id, NULL, &params);
+    pthread_mutex_unlock(&g_launch_sdk_mutex);
+    return rc;
+}
+
+static int ps5_get_foreground_user(int *user_id)
+{
+    return sceUserServiceGetForegroundUser(user_id);
+}
+
+static int ps5_launch_app(const char *title_id, unsigned int user_id)
+{
+    return launch_app_ps5(title_id, user_id);
+}
+
+static int ps5_get_running_app(char *out, size_t size)
+{
+    return get_running_app_title(out, size);
+}
+
+static void ps5_sleep_ms(int ms)
+{
+    if (ms > 0)
+        usleep((useconds_t)ms * 1000);
+}
+
+static long long ps5_now_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int ps5_should_stop(void)
+{
+    return !atomic_load(&g_running) || g_web_stop;
+}
+
+static const launch_ops_t ps5_launch_ops = {
+    ps5_get_foreground_user,
+    ps5_launch_app,
+    ps5_get_running_app,
+    ps5_sleep_ms,
+    ps5_now_ms,
+    ps5_should_stop,
+};
+
+struct launch_job {
+    int sock;
+    int timeout_ms;
+    char title_id[0x20];
+};
+
+static void launch_join_finished(void)
+{
+    pthread_t tid;
+    int join = 0;
+
+    pthread_mutex_lock(&g_launch_mutex);
+    if (g_launch_joinable && !g_launch_busy) {
+        tid = g_launch_tid;
+        g_launch_joinable = 0;
+        join = 1;
+    }
+    pthread_mutex_unlock(&g_launch_mutex);
+    if (join)
+        pthread_join(tid, NULL);
+}
+
+static void launch_join_any(void)
+{
+    for (;;) {
+        pthread_t tid;
+        int join = 0;
+
+        pthread_mutex_lock(&g_launch_mutex);
+        if (g_launch_joinable) {
+            tid = g_launch_tid;
+            g_launch_joinable = 0;
+            join = 1;
+        } else if (!g_launch_busy) {
+            pthread_mutex_unlock(&g_launch_mutex);
+            return;
+        }
+        pthread_mutex_unlock(&g_launch_mutex);
+        if (join) {
+            pthread_join(tid, NULL);
+            pthread_mutex_lock(&g_launch_mutex);
+            g_launch_busy = 0;
+            pthread_mutex_unlock(&g_launch_mutex);
+            return;
+        }
+        usleep(1000);
+    }
+}
+
+static void *thread_launch_worker(void *arg)
+{
+    struct launch_job *job = arg;
+    launch_result_t result;
+    char json[LAUNCH_JSON_CAP];
+    int n;
+    int status;
+
+    launch_sync(job->title_id, job->timeout_ms, &ps5_launch_ops, &result);
+    n = launch_format_json(&result, json, sizeof(json));
+    status = launch_http_status(result.outcome);
+    if (n > 0)
+        send_http_response(job->sock, status, "application/json", json, n, 1, 0);
+    else
+        send_http_response(job->sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+    close(job->sock);
+    free(job);
+
+    pthread_mutex_lock(&g_launch_mutex);
+    g_launch_busy = 0;
+    pthread_mutex_unlock(&g_launch_mutex);
+    return NULL;
 }
 
 /* ============================================================
@@ -1000,6 +1124,13 @@ static void copy_body_trim(const http_request_t *req, char *out, size_t out_size
     out[n] = '\0';
     while (n > 0 && (out[n - 1] == '\r' || out[n - 1] == '\n' || out[n - 1] == ' ' || out[n - 1] == '\t'))
         out[--n] = '\0';
+    {
+        size_t lead = 0;
+        while (out[lead] == ' ' || out[lead] == '\t' || out[lead] == '\r' || out[lead] == '\n')
+            lead++;
+        if (lead > 0)
+            memmove(out, out + lead, n - lead + 1);
+    }
 }
 
 static int pkg_delete_allowed(const char *path)
@@ -1029,6 +1160,7 @@ void handle_client(int sock)
     http_request_t req;
     int rc;
     char title_id_buf[32];
+    int sock_handed_off = 0;
 
     http_configure_client(sock);
     rc = http_read_request(sock, &request, &bytes_recv, HTTP_MAX_BODY);
@@ -1231,14 +1363,76 @@ void handle_client(int sock)
 
     if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/launch") == 0) {
         char title[0x20];
+        char json[LAUNCH_JSON_CAP];
+        int wait = 0;
+        int timeout_ms = LAUNCH_DEFAULT_TIMEOUT_MS;
+        int n;
+
         copy_body_trim(&req, title, sizeof(title));
-        pthread_mutex_lock(&g_cmd_mutex);
-        strncpy(g_cmd_launch_id, title, sizeof(g_cmd_launch_id) - 1);
-        g_cmd_launch_id[sizeof(g_cmd_launch_id) - 1] = '\0';
-        pthread_mutex_unlock(&g_cmd_mutex);
-        wake_main_loop();
-        reply_json(sock, 200, "{\"status\":\"ok\"}");
-        goto done;
+        if (!http_safe_title_id(title)) {
+            n = launch_format_error_json("invalid title id", json, sizeof(json));
+            if (n > 0)
+                reply_json(sock, 400, json);
+            goto done;
+        }
+        if (launch_parse_query(req.query, &wait, &timeout_ms) != 0) {
+            n = launch_format_error_json("invalid query parameter", json, sizeof(json));
+            if (n > 0)
+                reply_json(sock, 400, json);
+            goto done;
+        }
+        if (!wait) {
+            pthread_mutex_lock(&g_cmd_mutex);
+            strncpy(g_cmd_launch_id, title, sizeof(g_cmd_launch_id) - 1);
+            g_cmd_launch_id[sizeof(g_cmd_launch_id) - 1] = '\0';
+            pthread_mutex_unlock(&g_cmd_mutex);
+            wake_main_loop();
+            reply_json(sock, 200, "{\"status\":\"ok\"}");
+            goto done;
+        }
+
+        launch_join_finished();
+        pthread_mutex_lock(&g_launch_mutex);
+        if (g_launch_busy) {
+            pthread_mutex_unlock(&g_launch_mutex);
+            n = launch_format_error_json("launch already in progress", json, sizeof(json));
+            if (n > 0)
+                reply_json(sock, 409, json);
+            goto done;
+        }
+        g_launch_busy = 1;
+        pthread_mutex_unlock(&g_launch_mutex);
+
+        {
+            struct launch_job *job = malloc(sizeof(*job));
+            pthread_t tid;
+
+            if (!job) {
+                pthread_mutex_lock(&g_launch_mutex);
+                g_launch_busy = 0;
+                pthread_mutex_unlock(&g_launch_mutex);
+                send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+                goto done;
+            }
+            job->sock = sock;
+            job->timeout_ms = timeout_ms;
+            strncpy(job->title_id, title, sizeof(job->title_id) - 1);
+            job->title_id[sizeof(job->title_id) - 1] = '\0';
+            if (pthread_create(&tid, NULL, thread_launch_worker, job) != 0) {
+                free(job);
+                pthread_mutex_lock(&g_launch_mutex);
+                g_launch_busy = 0;
+                pthread_mutex_unlock(&g_launch_mutex);
+                send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+                goto done;
+            }
+            pthread_mutex_lock(&g_launch_mutex);
+            g_launch_tid = tid;
+            g_launch_joinable = 1;
+            pthread_mutex_unlock(&g_launch_mutex);
+            sock_handed_off = 1;
+            goto done;
+        }
     }
 
     if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/rescan") == 0) {
@@ -1472,7 +1666,8 @@ void handle_client(int sock)
 
 done:
     free(request);
-    close(sock);
+    if (!sock_handed_off)
+        close(sock);
 }
 
 /* ============================================================
@@ -1568,6 +1763,7 @@ void *thread_web_server(void *arg)
         g_web_listen_fd = -1;
     pthread_mutex_unlock(&g_web_mutex);
     close(server_fd);
+    launch_join_any();
     return NULL;
 }
 

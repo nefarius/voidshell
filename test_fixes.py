@@ -30,6 +30,7 @@ import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -125,6 +126,10 @@ def test_static_webserver() -> None:
     check('API   GET /api/stats reports frozen version and VOIDSHELL_SEMVER',
           'VOIDSHELL_VERSION' in src and 'semver' in src and 'VOIDSHELL_SEMVER' in src)
     check('API   POST /api/kill still requires X-VoidShell-Request', 'X-VoidShell-Request' in src)
+    check('API   POST /api/launch wait=1 hands off to a launch worker',
+          'wait=1' in slurp(ROOT / "docs" / "api.md") and 'thread_launch_worker' in src and
+          'launch_sync' in src and (ROOT / "src" / "launch.c").exists())
+    check('API   Makefile compiles launch.c', 'launch.c' in slurp(ROOT / "Makefile"))
 
 
 # ---------------------------------------------------------------------------
@@ -473,7 +478,48 @@ class MockHandler(BaseHTTPRequestHandler):
 
         if path == "/api/launch":
             tid = body.decode("utf-8", errors="replace").strip()
-            self._json({"status": "ok", "launched": tid})
+            qs = parse_qs(urlparse(self.path).query)
+            wait = (qs.get("wait") or ["0"])[0]
+            timeout_raw = (qs.get("timeout_ms") or [None])[0]
+            if not tid or not re.fullmatch(r"[A-Za-z0-9]+", tid) or len(tid) > 30:
+                self._json({"status": "error", "confirmed": False, "error": "invalid title id"}, 400)
+                return
+            wait_key = wait.lower()
+            if wait_key not in ("0", "1", "true", "false"):
+                self._json({"status": "error", "confirmed": False, "error": "invalid query parameter"}, 400)
+                return
+            if timeout_raw is not None and not re.fullmatch(r"[0-9]+", timeout_raw):
+                self._json({"status": "error", "confirmed": False, "error": "invalid query parameter"}, 400)
+                return
+            if wait_key in ("0", "false"):
+                self._json({"status": "ok"})
+                return
+            if tid == "PPSA00001":
+                self._json({
+                    "status": "ok", "confirmed": True, "already_running": True,
+                    "title_id": tid, "app_id": 0, "running_app": tid, "elapsed_ms": 5,
+                })
+                return
+            if tid == "PPSAFAIL1":
+                self._json({
+                    "status": "error", "confirmed": False, "error": "launch failed",
+                    "title_id": tid, "code": "0x80940003", "running_app": "",
+                }, 500)
+                return
+            if tid == "PPSATIME1":
+                self._json({
+                    "status": "timeout", "confirmed": False, "launched": True,
+                    "error": "timed out waiting for app to start",
+                    "title_id": tid, "app_id": 1234, "running_app": "", "elapsed_ms": 10000,
+                }, 504)
+                return
+            if tid == "PPSABUSY1":
+                self._json({"status": "error", "confirmed": False, "error": "launch already in progress"}, 409)
+                return
+            self._json({
+                "status": "ok", "confirmed": True, "already_running": False,
+                "title_id": tid, "app_id": 1234, "running_app": tid, "elapsed_ms": 420,
+            })
             return
 
         if path == "/api/notify":
@@ -748,6 +794,43 @@ def test_protocol(rest_port: int = MOCK_PORT, pkg_port: int = PKG_MOCK_PORT) -> 
               re.fullmatch(r"\d{2}\.\d{2}", str(data.get("firmware", ""))) is not None)
     except Exception as exc:
         check("API   /api/stats fields", False, str(exc))
+
+    # Launch API: async queue and wait=1 confirmation
+    try:
+        s, _, b = http_post("/api/launch", b"PPSA99575", rest_port)
+        data = json.loads(b)
+        check("API   POST /api/launch stays async and returns status ok",
+              s == 200 and data == {"status": "ok"})
+        s, _, b = http_post("/api/launch?wait=1", b"PPSA99575", rest_port)
+        data = json.loads(b)
+        check("API   POST /api/launch?wait=1 confirms the running title",
+              s == 200 and data.get("confirmed") is True and data.get("running_app") == "PPSA99575")
+        s, _, b = http_post("/api/launch?wait=1", b"PPSA00001", rest_port)
+        data = json.loads(b)
+        check("API   POST /api/launch?wait=1 reports an already running title",
+              s == 200 and data.get("already_running") is True and data.get("confirmed") is True)
+        s, _, b = http_post("/api/launch?wait=1", b"PPSAFAIL1", rest_port)
+        data = json.loads(b)
+        check("API   POST /api/launch?wait=1 reports an SDK launch failure",
+              s == 500 and data.get("confirmed") is False and data.get("code") == "0x80940003")
+        s, _, b = http_post("/api/launch?wait=1&timeout_ms=500", b"PPSATIME1", rest_port)
+        data = json.loads(b)
+        check("API   POST /api/launch?wait=1 reports a wait timeout",
+              s == 504 and data.get("status") == "timeout" and data.get("launched") is True)
+        s, _, b = http_post("/api/launch?wait=1", b"../x", rest_port)
+        data = json.loads(b)
+        check("API   POST /api/launch rejects an invalid title id",
+              s == 400 and data.get("error") == "invalid title id")
+        s, _, b = http_post("/api/launch?wait=maybe", b"PPSA99575", rest_port)
+        data = json.loads(b)
+        check("API   POST /api/launch rejects an invalid wait query",
+              s == 400 and data.get("error") == "invalid query parameter")
+        s, _, b = http_post("/api/launch?wait=1", b"PPSABUSY1", rest_port)
+        data = json.loads(b)
+        check("API   POST /api/launch?wait=1 reports a launch already in progress",
+              s == 409 and data.get("error") == "launch already in progress")
+    except Exception as exc:
+        check("API   launch API", False, str(exc))
 
     # Session endpoint
     try:

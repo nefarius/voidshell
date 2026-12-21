@@ -5,6 +5,7 @@
 #include "logging.h"
 #include "types.h"
 #include "instance.h"
+#include "launch.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -383,6 +384,218 @@ static void test_terminate(void)
     unlink(path);
 }
 
+struct fake_launch {
+    int user_rc;
+    int user_id;
+    int launch_rc;
+    int running_mode; /* 0 none, 1 title, -1 unknown, 2 delayed */
+    int polls_before_up;
+    int polls;
+    int stop_after_polls;
+    int stop_now;
+    long long now;
+    char running[0x20];
+};
+
+static struct fake_launch g_launch_fake;
+
+static int launch_fake_user(int *user_id)
+{
+    *user_id = g_launch_fake.user_id;
+    return g_launch_fake.user_rc;
+}
+
+static int launch_fake_app(const char *title_id, unsigned int user_id)
+{
+    (void)title_id;
+    (void)user_id;
+    return g_launch_fake.launch_rc;
+}
+
+static int launch_fake_running(char *out, size_t size)
+{
+    g_launch_fake.polls++;
+    if (!out || size == 0)
+        return -1;
+    out[0] = '\0';
+    if (g_launch_fake.running_mode < 0)
+        return -1;
+    if (g_launch_fake.running_mode == 2 && g_launch_fake.polls < g_launch_fake.polls_before_up)
+        return 0;
+    if (g_launch_fake.running_mode == 0)
+        return 0;
+    strncpy(out, g_launch_fake.running, size - 1);
+    out[size - 1] = '\0';
+    return 1;
+}
+
+static void launch_fake_sleep(int ms)
+{
+    if (ms > 0)
+        g_launch_fake.now += ms;
+}
+
+static long long launch_fake_now(void)
+{
+    return g_launch_fake.now;
+}
+
+static int launch_fake_stop(void)
+{
+    if (g_launch_fake.stop_now)
+        return 1;
+    return g_launch_fake.stop_after_polls > 0 && g_launch_fake.polls >= g_launch_fake.stop_after_polls;
+}
+
+static launch_ops_t launch_fake_ops(void)
+{
+    launch_ops_t ops = {
+        launch_fake_user, launch_fake_app, launch_fake_running,
+        launch_fake_sleep, launch_fake_now, launch_fake_stop
+    };
+    return ops;
+}
+
+static void reset_launch_fake(void)
+{
+    memset(&g_launch_fake, 0, sizeof(g_launch_fake));
+    g_launch_fake.user_id = 0x10000000;
+    g_launch_fake.launch_rc = 42;
+    g_launch_fake.running_mode = 1;
+    strncpy(g_launch_fake.running, "PPSA99575", sizeof(g_launch_fake.running) - 1);
+}
+
+static void test_launch(void)
+{
+    int wait = -1;
+    int timeout_ms = -1;
+    launch_ops_t ops;
+    launch_result_t result;
+    char json[LAUNCH_JSON_CAP];
+    int n;
+
+    CHECK(launch_parse_query(NULL, &wait, &timeout_ms) == 0 && wait == 0 &&
+          timeout_ms == LAUNCH_DEFAULT_TIMEOUT_MS, "absent query is async with default timeout");
+    CHECK(launch_parse_query("wait=1", &wait, &timeout_ms) == 0 && wait == 1, "wait=1 is sync");
+    CHECK(launch_parse_query("wait=true", &wait, &timeout_ms) == 0 && wait == 1, "wait=true is sync");
+    CHECK(launch_parse_query("wait=0", &wait, &timeout_ms) == 0 && wait == 0, "wait=0 is async");
+    CHECK(launch_parse_query("wait=false", &wait, &timeout_ms) == 0 && wait == 0, "wait=false is async");
+    CHECK(launch_parse_query("wait=maybe", &wait, &timeout_ms) != 0, "unknown wait is invalid");
+    CHECK(launch_parse_query("wait=1&timeout_ms=0", &wait, &timeout_ms) == 0 &&
+          timeout_ms == LAUNCH_DEFAULT_TIMEOUT_MS, "timeout_ms=0 uses the default");
+    CHECK(launch_parse_query("timeout_ms=100", &wait, &timeout_ms) == 0 &&
+          timeout_ms == LAUNCH_MIN_TIMEOUT_MS, "timeout_ms below the minimum is clamped");
+    CHECK(launch_parse_query("timeout_ms=99999", &wait, &timeout_ms) == 0 &&
+          timeout_ms == LAUNCH_MAX_TIMEOUT_MS, "timeout_ms above the maximum is clamped");
+    CHECK(launch_parse_query("timeout_ms=9999999999", &wait, &timeout_ms) == 0 &&
+          timeout_ms == LAUNCH_MAX_TIMEOUT_MS, "timeout_ms above INT_MAX is clamped");
+    CHECK(launch_parse_query("timeout_ms=000000000000000500", &wait, &timeout_ms) == 0 &&
+          timeout_ms == LAUNCH_MIN_TIMEOUT_MS, "long zero-padded timeout_ms is not truncated");
+    CHECK(launch_parse_query("wait=True", &wait, &timeout_ms) == 0 && wait == 1, "wait=True is sync");
+    CHECK(launch_parse_query("timeout_ms=-1", &wait, &timeout_ms) != 0, "negative timeout_ms is invalid");
+    CHECK(launch_parse_query("timeout_ms=abc", &wait, &timeout_ms) != 0, "non-numeric timeout_ms is invalid");
+
+    CHECK(launch_http_status(LAUNCH_OK) == 200 && launch_http_status(LAUNCH_ALREADY_RUNNING) == 200,
+          "confirmed launches map to HTTP 200");
+    CHECK(launch_http_status(LAUNCH_INVALID) == 400, "invalid launch maps to HTTP 400");
+    CHECK(launch_http_status(LAUNCH_FAILED) == 500, "failed launch maps to HTTP 500");
+    CHECK(launch_http_status(LAUNCH_NO_USER) == 503 && launch_http_status(LAUNCH_ABORTED) == 503,
+          "no user and abort map to HTTP 503");
+    CHECK(launch_http_status(LAUNCH_TIMEOUT) == 504, "timeout maps to HTTP 504");
+    CHECK(strcmp(http_status_text(409), "409 Conflict") == 0 &&
+          strcmp(http_status_text(503), "503 Service Unavailable") == 0 &&
+          strcmp(http_status_text(504), "504 Gateway Timeout") == 0,
+          "HTTP status text covers 409, 503, and 504");
+
+    reset_launch_fake();
+    ops = launch_fake_ops();
+    launch_sync("PPSA99575", 10000, &ops, &result);
+    CHECK(result.outcome == LAUNCH_OK && result.confirmed && !result.already_running &&
+          result.app_id == 42 && strcmp(result.running_app, "PPSA99575") == 0,
+          "immediate running_app match confirms the launch");
+    n = launch_format_json(&result, json, sizeof(json));
+    CHECK(n > 0 && strstr(json, "\"confirmed\":true") && strstr(json, "\"already_running\":false") &&
+          strstr(json, "\"app_id\":42"), "confirmed launch JSON");
+
+    reset_launch_fake();
+    g_launch_fake.running_mode = 2;
+    g_launch_fake.polls_before_up = 3;
+    strncpy(g_launch_fake.running, "ppsa99575", sizeof(g_launch_fake.running) - 1);
+    ops = launch_fake_ops();
+    launch_sync("PPSA99575", 10000, &ops, &result);
+    CHECK(result.outcome == LAUNCH_OK && result.confirmed && result.elapsed_ms >= 200,
+          "delayed case-insensitive running_app match confirms the launch");
+
+    reset_launch_fake();
+    g_launch_fake.launch_rc = -1;
+    ops = launch_fake_ops();
+    launch_sync("PPSA99575", 10000, &ops, &result);
+    CHECK(result.outcome == LAUNCH_ALREADY_RUNNING && result.confirmed && result.already_running &&
+          result.app_id == 0, "negative SDK rc with matching running_app is already running");
+    n = launch_format_json(&result, json, sizeof(json));
+    CHECK(n > 0 && strstr(json, "\"already_running\":true"), "already-running JSON");
+
+    reset_launch_fake();
+    g_launch_fake.launch_rc = (int)0x80940003;
+    g_launch_fake.running_mode = 0;
+    ops = launch_fake_ops();
+    launch_sync("PPSA99575", 10000, &ops, &result);
+    CHECK(result.outcome == LAUNCH_FAILED && !result.confirmed, "SDK launch failure is reported");
+    n = launch_format_json(&result, json, sizeof(json));
+    CHECK(n > 0 && strstr(json, "\"code\":\"0x80940003\"") && strstr(json, "\"error\":\"launch failed\""),
+          "failed launch JSON includes the hex SDK code");
+
+    reset_launch_fake();
+    g_launch_fake.user_rc = (int)0x80960003;
+    g_launch_fake.user_id = -1;
+    ops = launch_fake_ops();
+    launch_sync("PPSA99575", 10000, &ops, &result);
+    CHECK(result.outcome == LAUNCH_NO_USER && !result.confirmed, "missing foreground user fails the launch");
+    n = launch_format_json(&result, json, sizeof(json));
+    CHECK(n > 0 && strstr(json, "\"error\":\"no foreground user\""), "no-foreground-user JSON");
+
+    reset_launch_fake();
+    g_launch_fake.running_mode = 0;
+    ops = launch_fake_ops();
+    launch_sync("PPSA99575", 500, &ops, &result);
+    CHECK(result.outcome == LAUNCH_TIMEOUT && !result.confirmed && result.launched &&
+          result.elapsed_ms >= 500, "unconfirmed launch times out with launched true");
+    n = launch_format_json(&result, json, sizeof(json));
+    CHECK(n > 0 && strstr(json, "\"status\":\"timeout\"") && strstr(json, "\"launched\":true"),
+          "timeout JSON");
+
+    reset_launch_fake();
+    g_launch_fake.running_mode = 0;
+    g_launch_fake.stop_after_polls = 1;
+    ops = launch_fake_ops();
+    launch_sync("PPSA99575", 10000, &ops, &result);
+    CHECK(result.outcome == LAUNCH_ABORTED && !result.confirmed, "shutdown aborts a waiting launch");
+
+    reset_launch_fake();
+    g_launch_fake.stop_now = 1;
+    g_launch_fake.running_mode = -1;
+    ops = launch_fake_ops();
+    launch_sync("PPSA99575", 10000, &ops, &result);
+    n = launch_format_json(&result, json, sizeof(json));
+    CHECK(result.outcome == LAUNCH_ABORTED && result.running_known < 0 &&
+          n > 0 && strstr(json, "\"running_app\":null"),
+          "immediate shutdown observes running_app instead of reporting none");
+
+    reset_launch_fake();
+    g_launch_fake.launch_rc = -5;
+    g_launch_fake.running_mode = -1;
+    ops = launch_fake_ops();
+    launch_sync("PPSA99575", 10000, &ops, &result);
+    n = launch_format_json(&result, json, sizeof(json));
+    CHECK(result.outcome == LAUNCH_FAILED && n > 0 && strstr(json, "\"running_app\":null"),
+          "failed lookup formats running_app as null");
+
+    launch_sync("../x", 10000, &ops, &result);
+    CHECK(result.outcome == LAUNCH_INVALID, "unsafe title id is rejected");
+    n = launch_format_error_json("invalid title id", json, sizeof(json));
+    CHECK(n > 0 && strstr(json, "\"error\":\"invalid title id\""), "invalid title JSON");
+}
+
 static void test_logging(void)
 {
     struct stat st;
@@ -408,6 +621,7 @@ int main(void)
     test_pidfile();
     test_proc_name();
     test_terminate();
+    test_launch();
     test_logging();
     if (g_fails) {
         printf("%d failed\n", g_fails);
