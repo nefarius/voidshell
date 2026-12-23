@@ -219,10 +219,22 @@ void detect_local_ip(void)
         if (connect(sock, (struct sockaddr *)&dns, sizeof(dns)) == 0) {
             struct sockaddr_in local;
             socklen_t local_len = sizeof(local);
-            if (getsockname(sock, (struct sockaddr *)&local, &local_len) == 0)
-                inet_ntop(AF_INET, &local.sin_addr, g_ip_address, sizeof(g_ip_address));
+            char ip_buf[sizeof(g_ip_address)];
+            if (getsockname(sock, (struct sockaddr *)&local, &local_len) == 0 &&
+                inet_ntop(AF_INET, &local.sin_addr, ip_buf, sizeof(ip_buf)) != NULL) {
+                memcpy(g_ip_address, ip_buf, sizeof(g_ip_address));
+            }
         }
         close(sock);
+    }
+}
+
+static void sleep_interruptible_ms(int ms)
+{
+    while (ms > 0 && atomic_load(&g_running)) {
+        int slice = ms > 100 ? 100 : ms;
+        usleep((useconds_t)slice * 1000);
+        ms -= slice;
     }
 }
 
@@ -299,10 +311,15 @@ void *thread_stats_monitor(void *arg)
         if (elapsed > 30.0 /* DAT_0021f0a0 threshold */) {
             log_debug("CORE: System time jump detected (Wake?). Restarting services.");
             notify_system("VoidShell: Wake Detected (Time Jump)");
-            sceKernelUsleep(5000000);
-            restart_webserver();
+            sleep_interruptible_ms(5000);
+            if (atomic_load(&g_running))
+                restart_webserver();
+            /* Reset baseline after wake handling so a long wake/restart does not
+             * trigger a second spurious restart on the next 2 s tick. */
+            t_start = time(NULL);
+        } else {
+            t_start = t_now;
         }
-        t_start = t_now;
 
     } while (g_running);
 
@@ -458,7 +475,7 @@ int main(void)
 
     /* --- 10. Spawn web server thread (if enabled) --- */
     if (g_enable_web_server) {
-        pthread_create(&g_tid_webserver, NULL, thread_web_server, NULL);
+        webserver_start_rest();
     }
 
     /* --- 11. Spawn stats and autorun threads --- */
@@ -490,11 +507,7 @@ int main(void)
     mkdir("/user/data/void_tmp", 0777);
 
     /* --- 17. Spawn PKG install server --- */
-    {
-        pthread_t tid_pkg;
-        pthread_create(&tid_pkg, NULL, thread_pkg_server, NULL);
-        pthread_detach(tid_pkg);
-    }
+    webserver_start_pkg();
 
     /* --- 18. Main scan loop --- */
     while (atomic_load(&g_running)) {
@@ -552,10 +565,7 @@ int main(void)
         wait_main_loop_until(sleep_ms, wake_gen);
     }
 
-    webserver_request_stop();
-    wake_main_loop();
-    if (g_enable_web_server)
-        pthread_join(g_tid_webserver, NULL);
+    webserver_shutdown();
     ps5_launch_shutdown();
     image_mount_shutdown();
     pidfile_remove_if_owned(VOIDSHELL_PID_PATH, (int)getpid());

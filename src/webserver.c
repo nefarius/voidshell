@@ -124,27 +124,182 @@ void pkg_log(const char *fmt, ...)
     fclose(fp);
 }
 
-static pthread_mutex_t g_web_mutex = PTHREAD_MUTEX_INITIALIZER;
-static volatile int    g_web_stop = 0;
-static int             g_web_listen_fd = -1;
-static int             g_pkg_listen_fd = -1;
+static pthread_mutex_t g_web_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_web_mutex           = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int     g_web_stop            = 0;
+static _Atomic int     g_pkg_stop            = 0;
+static int             g_web_listen_fd       = -1;
+static int             g_pkg_listen_fd       = -1;
+static int             g_web_thread_running  = 0;
+static int             g_pkg_thread_running  = 0;
+static pthread_t       g_tid_pkg;
+
+static int pkgserver_bind(void);
+
+static int bind_with_retry(int (*bind_fn)(void), int attempts, int delay_ms)
+{
+    int i;
+    int last_errno = 0;
+
+    if (attempts < 1)
+        attempts = 1;
+    for (i = 0; i < attempts && atomic_load(&g_running); i++) {
+        if (bind_fn() == 0)
+            return 0;
+        last_errno = errno;
+        if (i + 1 < attempts) {
+            int rem = delay_ms;
+            while (rem > 0 && atomic_load(&g_running)) {
+                int slice = rem > 100 ? 100 : rem;
+                usleep((useconds_t)slice * 1000);
+                rem -= slice;
+            }
+        }
+    }
+    errno = last_errno ? last_errno : ECANCELED;
+    return -1;
+}
 
 void webserver_request_stop(void)
 {
-    int fd;
-
-    g_web_stop = 1;
+    atomic_store(&g_web_stop, 1);
+    atomic_store(&g_pkg_stop, 1);
     pthread_mutex_lock(&g_web_mutex);
-    fd = g_web_listen_fd;
+    if (g_web_listen_fd >= 0)
+        shutdown(g_web_listen_fd, SHUT_RDWR);
+    if (g_pkg_listen_fd >= 0)
+        shutdown(g_pkg_listen_fd, SHUT_RDWR);
     pthread_mutex_unlock(&g_web_mutex);
-    if (fd >= 0)
-        shutdown(fd, SHUT_RDWR);
-    pthread_mutex_lock(&g_web_mutex);
-    fd = g_pkg_listen_fd;
-    pthread_mutex_unlock(&g_web_mutex);
-    if (fd >= 0)
-        shutdown(fd, SHUT_RDWR);
     wake_main_loop();
+}
+
+static void stop_web_thread_locked(void)
+{
+    atomic_store(&g_web_stop, 1);
+    pthread_mutex_lock(&g_web_mutex);
+    if (g_web_listen_fd >= 0)
+        shutdown(g_web_listen_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&g_web_mutex);
+
+    if (g_web_thread_running) {
+        pthread_join(g_tid_webserver, NULL);
+        g_web_thread_running = 0;
+    }
+
+    pthread_mutex_lock(&g_web_mutex);
+    if (g_web_listen_fd >= 0) {
+        close(g_web_listen_fd);
+        g_web_listen_fd = -1;
+    }
+    pthread_mutex_unlock(&g_web_mutex);
+}
+
+static void stop_pkg_thread_locked(void)
+{
+    atomic_store(&g_pkg_stop, 1);
+    pthread_mutex_lock(&g_web_mutex);
+    if (g_pkg_listen_fd >= 0)
+        shutdown(g_pkg_listen_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&g_web_mutex);
+
+    if (g_pkg_thread_running) {
+        pthread_join(g_tid_pkg, NULL);
+        g_pkg_thread_running = 0;
+    }
+
+    pthread_mutex_lock(&g_web_mutex);
+    if (g_pkg_listen_fd >= 0) {
+        close(g_pkg_listen_fd);
+        g_pkg_listen_fd = -1;
+    }
+    pthread_mutex_unlock(&g_web_mutex);
+}
+
+static int start_web_thread_locked(int attempts, int delay_ms)
+{
+    int rc;
+
+    if (g_web_thread_running)
+        return 0;
+
+    atomic_store(&g_web_stop, 0);
+    if (bind_with_retry(webserver_bind, attempts, delay_ms) != 0) {
+        log_debug("REST: bind port %d failed (%s)", WEBSERVER_PORT, strerror(errno));
+        return -1;
+    }
+
+    rc = pthread_create(&g_tid_webserver, NULL, thread_web_server, NULL);
+    if (rc != 0) {
+        pthread_mutex_lock(&g_web_mutex);
+        if (g_web_listen_fd >= 0) {
+            close(g_web_listen_fd);
+            g_web_listen_fd = -1;
+        }
+        pthread_mutex_unlock(&g_web_mutex);
+        log_debug("REST: thread_web_server start failed (%d)", rc);
+        return -1;
+    }
+
+    g_web_thread_running = 1;
+    return 0;
+}
+
+static int start_pkg_thread_locked(int attempts, int delay_ms)
+{
+    int rc;
+
+    if (g_pkg_thread_running)
+        return 0;
+
+    atomic_store(&g_pkg_stop, 0);
+    if (bind_with_retry(pkgserver_bind, attempts, delay_ms) != 0) {
+        log_debug("PKG: bind port %d failed (%s)", PKGSERVER_PORT, strerror(errno));
+        return -1;
+    }
+
+    rc = pthread_create(&g_tid_pkg, NULL, thread_pkg_server, NULL);
+    if (rc != 0) {
+        pthread_mutex_lock(&g_web_mutex);
+        if (g_pkg_listen_fd >= 0) {
+            close(g_pkg_listen_fd);
+            g_pkg_listen_fd = -1;
+        }
+        pthread_mutex_unlock(&g_web_mutex);
+        log_debug("PKG: thread_pkg_server start failed (%d)", rc);
+        return -1;
+    }
+
+    g_pkg_thread_running = 1;
+    return 0;
+}
+
+int webserver_start_rest(void)
+{
+    int rc;
+
+    pthread_mutex_lock(&g_web_lifecycle_mutex);
+    rc = start_web_thread_locked(1, 0);
+    pthread_mutex_unlock(&g_web_lifecycle_mutex);
+    return rc;
+}
+
+int webserver_start_pkg(void)
+{
+    int rc;
+
+    pthread_mutex_lock(&g_web_lifecycle_mutex);
+    rc = start_pkg_thread_locked(1, 0);
+    pthread_mutex_unlock(&g_web_lifecycle_mutex);
+    return rc;
+}
+
+void webserver_shutdown(void)
+{
+    webserver_request_stop();
+    pthread_mutex_lock(&g_web_lifecycle_mutex);
+    stop_web_thread_locked();
+    stop_pkg_thread_locked();
+    pthread_mutex_unlock(&g_web_lifecycle_mutex);
 }
 
 /* ============================================================
@@ -152,28 +307,43 @@ void webserver_request_stop(void)
  * ============================================================ */
 void restart_webserver(void)
 {
-    int rc;
+    int web_ok = 1;
+    int pkg_ok = 1;
 
-    log_debug("REST: Restarting webserver service...");
-
-    pthread_mutex_lock(&g_web_mutex);
-    g_web_stop = 1;
-    if (g_web_listen_fd >= 0)
-        shutdown(g_web_listen_fd, SHUT_RDWR);
-    pthread_mutex_unlock(&g_web_mutex);
-
-    if (g_tid_webserver)
-        pthread_join(g_tid_webserver, NULL);
-
-    g_web_stop = 0;
-    rc = pthread_create(&g_tid_webserver, NULL, thread_web_server, NULL);
-    if (rc != 0) {
-        log_debug("REST: Webserver restart FAILED");
+    pthread_mutex_lock(&g_web_lifecycle_mutex);
+    if (!atomic_load(&g_running)) {
+        pthread_mutex_unlock(&g_web_lifecycle_mutex);
         return;
     }
 
-    log_debug("REST: Webserver is back online");
-    notify_system("Webserver back online");
+    log_debug("REST: Restarting webserver service...");
+
+    stop_web_thread_locked();
+    stop_pkg_thread_locked();
+
+    if (!atomic_load(&g_running)) {
+        pthread_mutex_unlock(&g_web_lifecycle_mutex);
+        return;
+    }
+
+    detect_local_ip();
+
+    if (g_enable_web_server && start_web_thread_locked(10, 500) != 0)
+        web_ok = 0;
+    if (start_pkg_thread_locked(10, 500) != 0)
+        pkg_ok = 0;
+
+    pthread_mutex_unlock(&g_web_lifecycle_mutex);
+
+    if (!atomic_load(&g_running))
+        return;
+
+    if (web_ok && pkg_ok) {
+        log_debug("REST: Webserver is back online");
+        notify_system("Webserver back online");
+    } else {
+        log_debug("REST: Webserver restart FAILED (rest=%d pkg=%d)", web_ok, pkg_ok);
+    }
 }
 
 /* ============================================================
@@ -729,7 +899,7 @@ static long long ps5_now_ms(void)
 
 static int ps5_should_stop(void)
 {
-    return !atomic_load(&g_running) || g_web_stop;
+    return !atomic_load(&g_running) || atomic_load(&g_web_stop);
 }
 
 static const launch_ops_t ps5_launch_ops = {
@@ -1687,6 +1857,42 @@ done:
         close(sock);
 }
 
+static int bind_listener_socket(int port, int rcvbuf)
+{
+    int            server_fd;
+    int            opt = 1;
+    struct sockaddr_in addr;
+
+    server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_fd < 0)
+        return -1;
+    if (server_fd >= FD_SETSIZE) {
+        close(server_fd);
+        errno = EMFILE;
+        return -1;
+    }
+
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    if (rcvbuf > 0)
+        setsockopt(server_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_port        = htons((uint16_t)port);
+    addr.sin_addr.s_addr = INADDR_ANY;
+
+    if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0
+        || listen(server_fd, 10) < 0
+        || http_set_nonblocking(server_fd) != 0) {
+        int saved = errno;
+        close(server_fd);
+        errno = saved;
+        return -1;
+    }
+
+    return server_fd;
+}
+
 /* ============================================================
  * webserver_bind
  * ============================================================
@@ -1695,9 +1901,7 @@ done:
  */
 int webserver_bind(void)
 {
-    int            server_fd;
-    int            opt = 1;
-    struct sockaddr_in addr;
+    int server_fd;
 
     pthread_mutex_lock(&g_web_mutex);
     if (g_web_listen_fd >= 0) {
@@ -1706,27 +1910,43 @@ int webserver_bind(void)
     }
     pthread_mutex_unlock(&g_web_mutex);
 
-    server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    server_fd = bind_listener_socket(WEBSERVER_PORT, 0);
     if (server_fd < 0)
         return -1;
 
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family      = AF_INET;
-    addr.sin_port        = htons(WEBSERVER_PORT);
-    addr.sin_addr.s_addr = INADDR_ANY;
-
-    if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0
-        || listen(server_fd, 10) < 0) {
-        int saved = errno;
+    pthread_mutex_lock(&g_web_mutex);
+    if (g_web_listen_fd >= 0) {
+        pthread_mutex_unlock(&g_web_mutex);
         close(server_fd);
-        errno = saved;
-        return -1;
+        return 0;
     }
+    g_web_listen_fd = server_fd;
+    pthread_mutex_unlock(&g_web_mutex);
+    return 0;
+}
+
+static int pkgserver_bind(void)
+{
+    int server_fd;
 
     pthread_mutex_lock(&g_web_mutex);
-    g_web_listen_fd = server_fd;
+    if (g_pkg_listen_fd >= 0) {
+        pthread_mutex_unlock(&g_web_mutex);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_web_mutex);
+
+    server_fd = bind_listener_socket(PKGSERVER_PORT, 0x200000);
+    if (server_fd < 0)
+        return -1;
+
+    pthread_mutex_lock(&g_web_mutex);
+    if (g_pkg_listen_fd >= 0) {
+        pthread_mutex_unlock(&g_web_mutex);
+        close(server_fd);
+        return 0;
+    }
+    g_pkg_listen_fd = server_fd;
     pthread_mutex_unlock(&g_web_mutex);
     return 0;
 }
@@ -1761,18 +1981,30 @@ void *thread_web_server(void *arg)
             return NULL;
     }
 
-    while (atomic_load(&g_running) && !g_web_stop) {
+    while (atomic_load(&g_running) && !atomic_load(&g_web_stop)) {
         FD_ZERO(&rfds);
         FD_SET(server_fd, &rfds);
         tv.tv_sec  = 1;
         tv.tv_usec = 0;
 
         rc = select(server_fd + 1, &rfds, NULL, NULL, &tv);
-        if (rc <= 0) continue;
+        if (!atomic_load(&g_running) || atomic_load(&g_web_stop))
+            break;
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (rc == 0)
+            continue;
 
         client_fd = accept(server_fd, NULL, NULL);
-        if (client_fd >= 0)
-            handle_client(client_fd);
+        if (client_fd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED)
+                continue;
+            break;
+        }
+        handle_client(client_fd);
     }
 
     pthread_mutex_lock(&g_web_mutex);
@@ -1792,47 +2024,53 @@ void *thread_web_server(void *arg)
 void *thread_pkg_server(void *arg)
 {
     int   server_fd, client_fd;
-    int   opt = 1;
-    struct sockaddr_in addr;
-    int rcvbuf = 0x200000;
     fd_set rfds;
     struct timeval tv;
 
     (void)arg;
 
-    server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd < 0) return NULL;
-
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR,   &opt,    sizeof(opt));
-    setsockopt(server_fd, SOL_SOCKET, SO_RCVBUF,      &rcvbuf, sizeof(rcvbuf));
-
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family      = AF_INET;
-    addr.sin_port        = htons(PKGSERVER_PORT);
-    addr.sin_addr.s_addr = INADDR_ANY;
-
-    if (bind(server_fd,   (struct sockaddr *)&addr, sizeof(addr)) < 0) goto done;
-    if (listen(server_fd, 10) < 0) goto done;
-
     pthread_mutex_lock(&g_web_mutex);
-    g_pkg_listen_fd = server_fd;
+    server_fd = g_pkg_listen_fd;
     pthread_mutex_unlock(&g_web_mutex);
 
-    while (atomic_load(&g_running)) {
+    if (server_fd < 0) {
+        if (pkgserver_bind() != 0)
+            return NULL;
+        pthread_mutex_lock(&g_web_mutex);
+        server_fd = g_pkg_listen_fd;
+        pthread_mutex_unlock(&g_web_mutex);
+        if (server_fd < 0)
+            return NULL;
+    }
+
+    while (atomic_load(&g_running) && !atomic_load(&g_pkg_stop)) {
         char *buf = NULL;
         size_t n = 0;
         int rc;
+        int sel;
         http_request_t req;
 
         FD_ZERO(&rfds);
         FD_SET(server_fd, &rfds);
         tv.tv_sec = 1;
         tv.tv_usec = 0;
-        if (select(server_fd + 1, &rfds, NULL, NULL, &tv) <= 0)
+        sel = select(server_fd + 1, &rfds, NULL, NULL, &tv);
+        if (!atomic_load(&g_running) || atomic_load(&g_pkg_stop))
+            break;
+        if (sel < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (sel == 0)
             continue;
 
         client_fd = accept(server_fd, NULL, NULL);
-        if (client_fd < 0) continue;
+        if (client_fd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED)
+                continue;
+            break;
+        }
         http_configure_client(client_fd);
 
         /* Read headers first; uploads stream the body themselves. */
@@ -1988,7 +2226,6 @@ void *thread_pkg_server(void *arg)
         close(client_fd);
     }
 
-done:
     pthread_mutex_lock(&g_web_mutex);
     if (g_pkg_listen_fd == server_fd)
         g_pkg_listen_fd = -1;

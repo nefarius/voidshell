@@ -8,6 +8,7 @@
 #include <strings.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
 #include <sys/socket.h>
@@ -168,10 +169,28 @@ void send_http_response(int sock, int status, const char *content_type,
         send_all(sock, body, (size_t)body_len);
 }
 
+int http_set_nonblocking(int sock)
+{
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags < 0)
+        return -1;
+    if (flags & O_NONBLOCK)
+        return 0;
+    return fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+}
+
 void http_configure_client(int sock)
 {
     int opt = 1;
+    int flags;
     struct timeval tv;
+
+    /* On FreeBSD/PS5, accept() inherits O_NONBLOCK from a non-blocking
+     * listening socket. Restore blocking mode so SO_RCVTIMEO/SO_SNDTIMEO
+     * govern client I/O instead of returning EAGAIN immediately. */
+    flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0 && (flags & O_NONBLOCK))
+        fcntl(sock, F_SETFL, flags & ~O_NONBLOCK);
 
     tv.tv_sec = 15;
     tv.tv_usec = 0;

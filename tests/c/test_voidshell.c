@@ -8,11 +8,14 @@
 #include "launch.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <pthread.h>
@@ -651,6 +654,61 @@ static void test_launch(void)
     CHECK(n > 0 && strstr(json, "\"error\":\"invalid title id\""), "invalid title JSON");
 }
 
+static void test_http_socket_modes(void)
+{
+    int listen_fd;
+    int sv[2] = { -1, -1 };
+    int flags;
+    int opt = 1;
+    struct sockaddr_in addr;
+    fd_set rfds;
+    struct timeval tv;
+
+    listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(listen_fd >= 0, "create loopback test listener");
+    if (listen_fd >= 0) {
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+
+        CHECK(bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+              listen(listen_fd, 4) == 0,
+              "bind and listen test socket");
+        CHECK(http_set_nonblocking(listen_fd) == 0, "http_set_nonblocking succeeds");
+        flags = fcntl(listen_fd, F_GETFL, 0);
+        CHECK(flags >= 0 && (flags & O_NONBLOCK) != 0, "listener socket has O_NONBLOCK set");
+
+        errno = 0;
+        CHECK(accept(listen_fd, NULL, NULL) < 0 &&
+              (errno == EAGAIN || errno == EWOULDBLOCK),
+              "idle non-blocking accept returns EAGAIN immediately");
+
+        CHECK(shutdown(listen_fd, SHUT_RDWR) == 0, "shutdown test listener");
+        FD_ZERO(&rfds);
+        FD_SET(listen_fd, &rfds);
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
+        CHECK(select(listen_fd + 1, &rfds, NULL, NULL, &tv) >= 0,
+              "select on shut-down listener returns promptly");
+        CHECK(accept(listen_fd, NULL, NULL) < 0,
+              "non-blocking accept on shut-down listener fails instead of hanging");
+        close(listen_fd);
+    }
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair for client mode test");
+    if (sv[0] >= 0 && sv[1] >= 0) {
+        CHECK(http_set_nonblocking(sv[0]) == 0, "mark client socket non-blocking");
+        http_configure_client(sv[0]);
+        flags = fcntl(sv[0], F_GETFL, 0);
+        CHECK(flags >= 0 && (flags & O_NONBLOCK) == 0,
+              "http_configure_client clears inherited O_NONBLOCK");
+        close(sv[0]);
+        close(sv[1]);
+    }
+}
+
 static void test_logging(void)
 {
     struct stat st;
@@ -672,6 +730,7 @@ int main(void)
     test_http_parse();
     test_split_http();
     test_max_body_http();
+    test_http_socket_modes();
     test_config();
     test_pidfile();
     test_proc_name();

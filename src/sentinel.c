@@ -266,11 +266,14 @@ void *thread_klog_monitor(void *arg)
                     strstr(line_buf, "apic_timer_recalibrate")) {
 
                     if (g_in_rest_mode) {
+                        int w;
                         g_in_rest_mode = 0;
                         log_debug("REST: Console waking from rest mode");
                         notify_system("VoidShell: Waking up...");
-                        sceKernelUsleep(10000000);
-                        restart_webserver();
+                        for (w = 0; w < 100 && atomic_load(&g_running); w++)
+                            usleep(100000);
+                        if (atomic_load(&g_running))
+                            restart_webserver();
                     }
 
                 } else if (strstr(line_buf, "Power Mode Change: SUSPEND") ||

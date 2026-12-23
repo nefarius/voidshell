@@ -39,6 +39,7 @@ int  strbuf_append_json_escaped(strbuf_t *sb, const char *s);
 int  send_all(int sock, const void *buf, size_t len);
 void send_http_response(int sock, int status, const char *content_type,
                         const void *body, long body_len, int no_cache, int cors);
+int  http_set_nonblocking(int sock);
 void http_configure_client(int sock);
 
 /* Parse METHOD SP PATH[?QUERY] SP HTTP/1.x from the first line. Returns 0 on success. */
