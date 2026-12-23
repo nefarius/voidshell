@@ -657,6 +657,7 @@ void scan_all_paths(void)
  * async main-loop path and a wait=1 worker from calling the SDK together.
  */
 static pthread_mutex_t g_launch_sdk_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int             g_owns_user_service;
 static pthread_mutex_t g_launch_mutex     = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t       g_launch_tid;
 static int             g_launch_busy;
@@ -682,9 +683,25 @@ int launch_app_ps5(const char *title_id, unsigned int user_id)
     return rc;
 }
 
-static int ps5_get_foreground_user(int *user_id)
+int ps5_get_foreground_user(int *user_id)
 {
-    return sceUserServiceGetForegroundUser(user_id);
+    int rc;
+
+    pthread_mutex_lock(&g_launch_sdk_mutex);
+    rc = launch_get_foreground_user(user_id, &g_owns_user_service,
+                                    sceUserServiceGetForegroundUser, sceUserServiceInitialize);
+    pthread_mutex_unlock(&g_launch_sdk_mutex);
+    return rc;
+}
+
+void ps5_launch_shutdown(void)
+{
+    pthread_mutex_lock(&g_launch_sdk_mutex);
+    if (g_owns_user_service) {
+        sceUserServiceTerminate();
+        g_owns_user_service = 0;
+    }
+    pthread_mutex_unlock(&g_launch_sdk_mutex);
 }
 
 static int ps5_launch_app(const char *title_id, unsigned int user_id)

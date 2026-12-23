@@ -10,12 +10,17 @@
 #define LAUNCH_POLL_INTERVAL_MS      100
 #define LAUNCH_JSON_CAP              512
 
+#define LAUNCH_USER_NOT_INITIALIZED    ((int)0x80960002u)
+#define LAUNCH_USER_ALREADY_INITIALIZED ((int)0x80960003u)
+#define LAUNCH_USER_NOT_LOGGED_IN      ((int)0x80960009u)
+
 typedef enum {
     LAUNCH_OK = 0,
     LAUNCH_ALREADY_RUNNING,
     LAUNCH_INVALID,
     LAUNCH_FAILED,
     LAUNCH_NO_USER,
+    LAUNCH_USER_SERVICE_FAILED,
     LAUNCH_ABORTED,
     LAUNCH_TIMEOUT
 } launch_outcome_t;
@@ -43,6 +48,14 @@ typedef struct {
     int elapsed_ms;
     const char *error;
 } launch_result_t;
+
+/* Caller serializes access. Claim ownership only if this call initializes the
+ * service; leave failed initialization retryable on the next launch. */
+int launch_get_foreground_user(int *user_id, int *owns_service,
+                               int (*get_user)(int *), int (*initialize)(const void *));
+
+/* NULL on success; distinguish an absent user from a failed service call. */
+const char *launch_foreground_user_error(int rc, int user_id);
 
 /*
  * Parse wait and timeout_ms from a query string (no leading '?').

@@ -46,7 +46,7 @@ Without `wait`, or with `wait=0` / `wait=false`, VoidShell queues the title for 
 | 400 | `{"status":"error","confirmed":false,"error":"invalid title id"}` or `"invalid query parameter"` |
 | 409 | `{"status":"error","confirmed":false,"error":"launch already in progress"}` |
 | 500 | `{"status":"error","confirmed":false,"error":"launch failed","title_id":"...","code":"0x........","running_app":...}` |
-| 503 | Same error shape with `"error":"no foreground user"` or `"shutting down"` |
+| 503 | Same error shape with `"error":"no foreground user"`, `"foreground user lookup failed"`, or `"shutting down"` |
 | 504 | `{"status":"timeout","confirmed":false,"launched":true,"error":"timed out waiting for app to start","title_id":"...","app_id":1234,"running_app":...,"elapsed_ms":10000}` |
 
 On the error and timeout replies, `running_app` uses the same `""` / `null` / title-ID values as `/api/stats`.

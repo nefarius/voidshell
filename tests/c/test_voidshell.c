@@ -465,6 +465,53 @@ static void reset_launch_fake(void)
     strncpy(g_launch_fake.running, "PPSA99575", sizeof(g_launch_fake.running) - 1);
 }
 
+static int user_service_ready;
+static int user_service_init_rc;
+static int user_service_init_calls;
+
+static int user_service_fake_get(int *user_id)
+{
+    if (!user_service_ready)
+        return LAUNCH_USER_NOT_INITIALIZED;
+    *user_id = 42;
+    return 0;
+}
+
+static int user_service_fake_init(const void *params)
+{
+    CHECK(params == NULL, "UserService uses default initialization parameters");
+    user_service_init_calls++;
+    if (user_service_init_rc == 0 || user_service_init_rc == LAUNCH_USER_ALREADY_INITIALIZED)
+        user_service_ready = 1;
+    return user_service_init_rc;
+}
+
+static void test_user_service(void)
+{
+    int user_id = 0;
+    int owns_service = 0;
+    int rc;
+
+    user_service_init_rc = -5;
+    rc = launch_get_foreground_user(&user_id, &owns_service, user_service_fake_get, user_service_fake_init);
+    CHECK(rc == -5 && user_id == -1 && !owns_service && user_service_init_calls == 1,
+          "initialization failure preserves the SDK code and does not claim ownership");
+
+    user_service_init_rc = 0;
+    rc = launch_get_foreground_user(&user_id, &owns_service, user_service_fake_get, user_service_fake_init);
+    CHECK(rc == 0 && user_id == 42 && owns_service && user_service_init_calls == 2,
+          "next launch retries initialization and reads the real user id");
+    rc = launch_get_foreground_user(&user_id, &owns_service, user_service_fake_get, user_service_fake_init);
+    CHECK(rc == 0 && user_id == 42 && owns_service && user_service_init_calls == 2,
+          "initialized service is reused without reinitializing or losing ownership");
+
+    user_service_ready = 0;
+    user_service_init_rc = LAUNCH_USER_ALREADY_INITIALIZED;
+    rc = launch_get_foreground_user(&user_id, &owns_service, user_service_fake_get, user_service_fake_init);
+    CHECK(rc == 0 && user_id == 42 && !owns_service && user_service_init_calls == 3,
+          "externally reinitialized service permits lookup but clears stale ownership");
+}
+
 static void test_launch(void)
 {
     int wait = -1;
@@ -499,8 +546,9 @@ static void test_launch(void)
           "confirmed launches map to HTTP 200");
     CHECK(launch_http_status(LAUNCH_INVALID) == 400, "invalid launch maps to HTTP 400");
     CHECK(launch_http_status(LAUNCH_FAILED) == 500, "failed launch maps to HTTP 500");
-    CHECK(launch_http_status(LAUNCH_NO_USER) == 503 && launch_http_status(LAUNCH_ABORTED) == 503,
-          "no user and abort map to HTTP 503");
+    CHECK(launch_http_status(LAUNCH_NO_USER) == 503 && launch_http_status(LAUNCH_ABORTED) == 503 &&
+          launch_http_status(LAUNCH_USER_SERVICE_FAILED) == 503,
+          "no user, user service failure and abort map to HTTP 503");
     CHECK(launch_http_status(LAUNCH_TIMEOUT) == 504, "timeout maps to HTTP 504");
     CHECK(strcmp(http_status_text(409), "409 Conflict") == 0 &&
           strcmp(http_status_text(503), "503 Service Unavailable") == 0 &&
@@ -546,13 +594,20 @@ static void test_launch(void)
           "failed launch JSON includes the hex SDK code");
 
     reset_launch_fake();
-    g_launch_fake.user_rc = (int)0x80960003;
+    g_launch_fake.user_rc = LAUNCH_USER_NOT_LOGGED_IN;
     g_launch_fake.user_id = -1;
     ops = launch_fake_ops();
     launch_sync("PPSA99575", 10000, &ops, &result);
     CHECK(result.outcome == LAUNCH_NO_USER && !result.confirmed, "missing foreground user fails the launch");
     n = launch_format_json(&result, json, sizeof(json));
     CHECK(n > 0 && strstr(json, "\"error\":\"no foreground user\""), "no-foreground-user JSON");
+
+    g_launch_fake.user_rc = LAUNCH_USER_NOT_INITIALIZED;
+    launch_sync("PPSA99575", 10000, &ops, &result);
+    n = launch_format_json(&result, json, sizeof(json));
+    CHECK(result.outcome == LAUNCH_USER_SERVICE_FAILED && !result.launched &&
+          n > 0 && strstr(json, "\"error\":\"foreground user lookup failed\"") &&
+          strstr(json, "\"code\":\"0x80960002\""), "UserService failure is distinct from no user");
 
     reset_launch_fake();
     g_launch_fake.running_mode = 0;
@@ -621,6 +676,7 @@ int main(void)
     test_pidfile();
     test_proc_name();
     test_terminate();
+    test_user_service();
     test_launch();
     test_logging();
     if (g_fails) {
