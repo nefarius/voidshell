@@ -8,6 +8,7 @@
 #include <strings.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
 #include <sys/socket.h>
@@ -168,16 +169,43 @@ void send_http_response(int sock, int status, const char *content_type,
         send_all(sock, body, (size_t)body_len);
 }
 
+int http_set_nonblocking(int sock)
+{
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags < 0)
+        return -1;
+    if (flags & O_NONBLOCK)
+        return 0;
+    return fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+}
+
 void http_configure_client(int sock)
 {
     int opt = 1;
+    int flags;
     struct timeval tv;
+
+    /* On FreeBSD/PS5, accept() inherits O_NONBLOCK from a non-blocking
+     * listening socket. Restore blocking mode so SO_RCVTIMEO/SO_SNDTIMEO
+     * govern client I/O instead of returning EAGAIN immediately. */
+    flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0 && (flags & O_NONBLOCK))
+        fcntl(sock, F_SETFL, flags & ~O_NONBLOCK);
 
     tv.tv_sec = 15;
     tv.tv_usec = 0;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
+}
+
+http_accept_action_t http_classify_accept_error(int err)
+{
+    if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR || err == ECONNABORTED)
+        return HTTP_ACCEPT_RETRY;
+    if (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM)
+        return HTTP_ACCEPT_BACKOFF;
+    return HTTP_ACCEPT_REBIND;
 }
 
 static long long monotonic_ms(void)
@@ -189,17 +217,26 @@ static long long monotonic_ms(void)
 
 static int wait_readable(int sock, long long deadline)
 {
-    long long left = deadline - monotonic_ms();
-    fd_set rfds;
-    struct timeval tv;
+    if (sock < 0 || sock >= FD_SETSIZE)
+        return -1;
 
-    if (left <= 0)
-        return 0;
-    FD_ZERO(&rfds);
-    FD_SET(sock, &rfds);
-    tv.tv_sec = (time_t)(left / 1000);
-    tv.tv_usec = (suseconds_t)((left % 1000) * 1000);
-    return select(sock + 1, &rfds, NULL, NULL, &tv);
+    for (;;) {
+        long long left = deadline - monotonic_ms();
+        fd_set rfds;
+        struct timeval tv;
+        int rc;
+
+        if (left <= 0)
+            return 0;
+        FD_ZERO(&rfds);
+        FD_SET(sock, &rfds);
+        tv.tv_sec = (time_t)(left / 1000);
+        tv.tv_usec = (suseconds_t)((left % 1000) * 1000);
+        rc = select(sock + 1, &rfds, NULL, NULL, &tv);
+        if (rc < 0 && errno == EINTR)
+            continue;
+        return rc;
+    }
 }
 
 int http_parse_request_line(const char *req, http_request_t *out)
@@ -283,14 +320,57 @@ static long find_content_length(const char *headers, const char *header_end)
     return -1;
 }
 
+int http_parse_content_length_header(const char *headers, size_t headers_len, long long *out_len)
+{
+    const char *p = headers;
+    const char *end = headers ? headers + headers_len : NULL;
+
+    if (!headers || !out_len)
+        return -1;
+
+    while (p < end) {
+        const char *eol = memchr(p, '\r', (size_t)(end - p));
+        if (!eol || eol + 1 >= end || eol[1] != '\n')
+            eol = end;
+        if ((p == headers || p[-1] == '\n') &&
+            (size_t)(eol - p) >= 15 &&
+            strncasecmp(p, "Content-Length:", 15) == 0) {
+            const char *v = p + 15;
+            long long val = 0;
+            int digits = 0;
+
+            while (v < eol && (*v == ' ' || *v == '\t'))
+                v++;
+            while (v < eol && *v >= '0' && *v <= '9') {
+                int d = *v - '0';
+                if (val > (9223372036854775807LL - d) / 10)
+                    return -1;
+                val = val * 10 + d;
+                v++;
+                digits++;
+            }
+            while (v < eol && (*v == ' ' || *v == '\t'))
+                v++;
+            if (digits == 0 || v != eol)
+                return -1;
+            *out_len = val;
+            return 0;
+        }
+        if (eol == end)
+            break;
+        p = eol + 2;
+    }
+    return -1;
+}
+
 int http_read_request(int sock, char **buf, size_t *len, size_t max_body)
 {
     size_t cap = HTTP_INITIAL_CAP;
     size_t got = 0;
     char *data;
     long long deadline = monotonic_ms() + HTTP_READ_DEADLINE_MS;
-    char *sep = NULL;
-    long content_length = -1;
+    int have_headers = 0;
+    long content_length = 0;
     size_t header_bytes = 0;
 
     data = malloc(cap);
@@ -299,28 +379,29 @@ int http_read_request(int sock, char **buf, size_t *len, size_t max_body)
     data[0] = '\0';
 
     for (;;) {
-        if (!sep) {
-            sep = strstr(data, "\r\n\r\n");
+        if (!have_headers) {
+            char *sep = strstr(data, "\r\n\r\n");
             if (sep) {
+                long parsed_cl;
                 header_bytes = (size_t)(sep + 4 - data);
                 if (header_bytes > HTTP_MAX_HEADER) {
                     free(data);
                     return 413;
                 }
-                content_length = find_content_length(data, sep);
-                if (content_length == -2 || (content_length >= 0 && (size_t)content_length > max_body)) {
+                parsed_cl = find_content_length(data, sep);
+                if (parsed_cl == -2 || (parsed_cl >= 0 && (size_t)parsed_cl > max_body)) {
                     free(data);
                     return 413;
                 }
-                if (content_length < 0)
-                    content_length = 0;
+                content_length = parsed_cl < 0 ? 0 : parsed_cl;
+                have_headers = 1;
             } else if (got > HTTP_MAX_HEADER) {
                 free(data);
                 return 413;
             }
         }
 
-        if (sep && got >= header_bytes + (size_t)content_length) {
+        if (have_headers && got >= header_bytes + (size_t)content_length) {
             data[got] = '\0';
             *buf = data;
             *len = got;
@@ -343,7 +424,6 @@ int http_read_request(int sock, char **buf, size_t *len, size_t max_body)
             }
             data = grown;
             cap = ncap;
-            sep = NULL;
         }
 
         if (wait_readable(sock, deadline) <= 0) {
@@ -360,7 +440,6 @@ int http_read_request(int sock, char **buf, size_t *len, size_t max_body)
             }
             got += (size_t)n;
             data[got] = '\0';
-            sep = NULL;
         }
     }
 }
@@ -499,6 +578,30 @@ int http_safe_title_id(const char *id)
         return 0;
     for (i = 0; i < n; i++) {
         if (!isalnum((unsigned char)id[i]))
+            return 0;
+    }
+    return 1;
+}
+
+int http_is_http_url(const char *url)
+{
+    const char *rest;
+    const char *p;
+
+    if (!url)
+        return 0;
+    if (strncmp(url, "http://", 7) == 0)
+        rest = url + 7;
+    else if (strncmp(url, "https://", 8) == 0)
+        rest = url + 8;
+    else
+        return 0;
+
+    if (*rest == '\0' || *rest == '/' || isspace((unsigned char)*rest))
+        return 0;
+    for (p = url; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 0x20 || c >= 0x7f)
             return 0;
     }
     return 1;

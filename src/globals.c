@@ -18,9 +18,9 @@
  * Main loop control
  * ---------------------------------------------------------- */
 _Atomic int   g_running        = 1;
-volatile char g_paused         = 0;
-volatile char g_cmd_rescan     = 0;
-volatile char g_library_dirty  = 0;
+_Atomic int   g_paused         = 0;
+_Atomic int   g_cmd_rescan     = 0;
+_Atomic int   g_library_dirty  = 0;
 char          g_cmd_launch_id[0x20] = {0};
 char          g_ip_address[0x20]    = "127.0.0.1";
 
@@ -48,7 +48,7 @@ char g_sys_uptime[0x40]    = "Unknown";
  * ---------------------------------------------------------- */
 int  g_session_count               = 0;
 char g_session_installed[200][0x20];
-char g_security_trip               = 0;
+_Atomic int g_security_trip        = 0;
 
 /* ----------------------------------------------------------
  * Library (populated by refresh_library in webserver.c)

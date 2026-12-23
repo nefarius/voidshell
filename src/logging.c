@@ -27,7 +27,8 @@
 #define LOGS_DIR    VOIDSHELL_LOGS_DIR
 #define DEBUG_LOG   LOGS_DIR "/debug.log"
 #define DEBUG_LOG_1 LOGS_DIR "/debug.log.1"
-#define STARTUP_LOG LOGS_DIR "/startup.log"
+#define STARTUP_LOG   LOGS_DIR "/startup.log"
+#define STARTUP_LOG_1 LOGS_DIR "/startup.log.1"
 #define DEBUG_LOG_MAX_BYTES (256 * 1024)
 
 static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -41,15 +42,15 @@ static void ensure_logs_dir(void)
     g_logs_dir_ready = 1;
 }
 
-static void rotate_debug_log_if_needed(void)
+static void rotate_log_if_needed(const char *path, const char *backup)
 {
     struct stat st;
-    if (stat(DEBUG_LOG, &st) != 0)
+    if (stat(path, &st) != 0)
         return;
     if (st.st_size < DEBUG_LOG_MAX_BYTES)
         return;
-    unlink(DEBUG_LOG_1);
-    rename(DEBUG_LOG, DEBUG_LOG_1);
+    unlink(backup);
+    rename(path, backup);
 }
 
 static void write_log_line(const char *path, const char *prefix,
@@ -96,7 +97,7 @@ void log_debug(const char *fmt, ...)
     va_list ap;
 
     pthread_mutex_lock(&g_log_mutex);
-    rotate_debug_log_if_needed();
+    rotate_log_if_needed(DEBUG_LOG, DEBUG_LOG_1);
     va_start(ap, fmt);
     write_log_line(DEBUG_LOG, NULL, fmt, ap, 0);
     va_end(ap);
@@ -108,8 +109,31 @@ void log_startup(const char *fmt, ...)
     va_list ap;
 
     pthread_mutex_lock(&g_log_mutex);
+    rotate_log_if_needed(STARTUP_LOG, STARTUP_LOG_1);
     va_start(ap, fmt);
     write_log_line(STARTUP_LOG, "STARTUP: ", fmt, ap, 1);
     va_end(ap);
+    pthread_mutex_unlock(&g_log_mutex);
+}
+
+void log_clear_debug(void)
+{
+    FILE *fp;
+
+    pthread_mutex_lock(&g_log_mutex);
+    ensure_logs_dir();
+    fp = fopen(DEBUG_LOG, "w");
+    if (fp)
+        fclose(fp);
+    pthread_mutex_unlock(&g_log_mutex);
+}
+
+void log_lock(void)
+{
+    pthread_mutex_lock(&g_log_mutex);
+}
+
+void log_unlock(void)
+{
     pthread_mutex_unlock(&g_log_mutex);
 }

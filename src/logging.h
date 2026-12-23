@@ -24,4 +24,11 @@ void log_debug(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
  */
 void log_startup(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+/** Truncate debug.log under the logger mutex. */
+void log_clear_debug(void);
+
+/** Lock/unlock the logger mutex around direct debug.log reads. */
+void log_lock(void);
+void log_unlock(void);
+
 #endif /* LOGGING_H */

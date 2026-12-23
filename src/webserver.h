@@ -9,7 +9,12 @@ void *thread_pkg_server(void *arg);
 /* Bind and listen on WEBSERVER_PORT. Returns 0, or -1 with errno set. */
 int webserver_bind(void);
 
-/* Called by sentinel / stats monitor to restart the web server */
+/* Start/stop the REST and PKG server threads under lifecycle locking. */
+int  webserver_start_rest(void);
+int  webserver_start_pkg(void);
+void webserver_shutdown(void);
+
+/* Called by sentinel / stats monitor to restart the web servers after wake */
 void restart_webserver(void);
 
 /* HTTP helpers */
