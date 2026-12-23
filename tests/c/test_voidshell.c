@@ -502,15 +502,14 @@ static void test_user_service(void)
     CHECK(rc == 0 && user_id == 42 && owns_service && user_service_init_calls == 2,
           "next launch retries initialization and reads the real user id");
     rc = launch_get_foreground_user(&user_id, &owns_service, user_service_fake_get, user_service_fake_init);
-    CHECK(rc == 0 && user_id == 42 && user_service_init_calls == 2,
-          "initialized service is reused without reinitializing");
+    CHECK(rc == 0 && user_id == 42 && owns_service && user_service_init_calls == 2,
+          "initialized service is reused without reinitializing or losing ownership");
 
     user_service_ready = 0;
     user_service_init_rc = LAUNCH_USER_ALREADY_INITIALIZED;
-    owns_service = 0;
     rc = launch_get_foreground_user(&user_id, &owns_service, user_service_fake_get, user_service_fake_init);
     CHECK(rc == 0 && user_id == 42 && !owns_service && user_service_init_calls == 3,
-          "already initialized still permits lookup without claiming ownership");
+          "externally reinitialized service permits lookup but clears stale ownership");
 }
 
 static void test_launch(void)

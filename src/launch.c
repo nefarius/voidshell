@@ -140,6 +140,9 @@ int launch_get_foreground_user(int *user_id, int *owns_service,
     if (rc != LAUNCH_USER_NOT_INITIALIZED)
         return rc;
 
+    /* The previously initialized service is gone; don't carry ownership
+     * over if another caller initializes it before we do. */
+    *owns_service = 0;
     rc = initialize(NULL);
     if (rc == 0)
         *owns_service = 1;
