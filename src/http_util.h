@@ -36,11 +36,18 @@ int  strbuf_appendf(strbuf_t *sb, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
 int  strbuf_append_json_escaped(strbuf_t *sb, const char *s);
 
+typedef enum {
+    HTTP_ACCEPT_RETRY = 0,
+    HTTP_ACCEPT_BACKOFF,
+    HTTP_ACCEPT_REBIND
+} http_accept_action_t;
+
 int  send_all(int sock, const void *buf, size_t len);
 void send_http_response(int sock, int status, const char *content_type,
                         const void *body, long body_len, int no_cache, int cors);
 int  http_set_nonblocking(int sock);
 void http_configure_client(int sock);
+http_accept_action_t http_classify_accept_error(int err);
 
 /* Parse METHOD SP PATH[?QUERY] SP HTTP/1.x from the first line. Returns 0 on success. */
 int  http_parse_request_line(const char *req, http_request_t *out);

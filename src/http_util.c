@@ -199,6 +199,15 @@ void http_configure_client(int sock)
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 }
 
+http_accept_action_t http_classify_accept_error(int err)
+{
+    if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR || err == ECONNABORTED)
+        return HTTP_ACCEPT_RETRY;
+    if (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM)
+        return HTTP_ACCEPT_BACKOFF;
+    return HTTP_ACCEPT_REBIND;
+}
+
 static long long monotonic_ms(void)
 {
     struct timespec now;

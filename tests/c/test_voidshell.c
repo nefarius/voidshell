@@ -707,6 +707,23 @@ static void test_http_socket_modes(void)
         close(sv[0]);
         close(sv[1]);
     }
+
+    CHECK(http_classify_accept_error(EAGAIN) == HTTP_ACCEPT_RETRY,
+          "EAGAIN retries accept immediately");
+    CHECK(http_classify_accept_error(EINTR) == HTTP_ACCEPT_RETRY,
+          "EINTR retries accept immediately");
+    CHECK(http_classify_accept_error(ECONNABORTED) == HTTP_ACCEPT_RETRY,
+          "ECONNABORTED retries accept immediately");
+    CHECK(http_classify_accept_error(EMFILE) == HTTP_ACCEPT_BACKOFF,
+          "EMFILE backs off without tearing down the listener");
+    CHECK(http_classify_accept_error(ENOBUFS) == HTTP_ACCEPT_BACKOFF,
+          "ENOBUFS backs off without tearing down the listener");
+    CHECK(http_classify_accept_error(163) == HTTP_ACCEPT_REBIND,
+          "PS5 SceNet errno 163 triggers listener rebind");
+    CHECK(http_classify_accept_error(EINVAL) == HTTP_ACCEPT_REBIND,
+          "EINVAL triggers listener rebind");
+    CHECK(http_classify_accept_error(EBADF) == HTTP_ACCEPT_REBIND,
+          "EBADF triggers listener rebind");
 }
 
 static void test_logging(void)
