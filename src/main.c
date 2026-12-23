@@ -219,7 +219,7 @@ void detect_local_ip(void)
         if (connect(sock, (struct sockaddr *)&dns, sizeof(dns)) == 0) {
             struct sockaddr_in local;
             socklen_t local_len = sizeof(local);
-            char ip_buf[sizeof(g_ip_address)];
+            char ip_buf[sizeof(g_ip_address)] = {0};
             if (getsockname(sock, (struct sockaddr *)&local, &local_len) == 0 &&
                 inet_ntop(AF_INET, &local.sin_addr, ip_buf, sizeof(ip_buf)) != NULL) {
                 memcpy(g_ip_address, ip_buf, sizeof(g_ip_address));
