@@ -167,7 +167,8 @@ void write_pid_file(void)
 {
     if (pidfile_write(VOIDSHELL_PID_PATH, (int)getpid()) != 0)
         log_startup("Could not write %s", VOIDSHELL_PID_PATH);
-    log_startup("Process Init (PID: %d)", getpid());
+    log_startup("Process Init (PID: %d) - VoidShell %s (Nefarius fork)",
+                getpid(), VOIDSHELL_SEMVER);
 }
 
 static int instance_list_procs(instance_process_cb cb, void *ctx)
@@ -470,9 +471,8 @@ int main(void)
     }
 
     /* --- 12. Startup notification --- */
-    notify_system("VoidShell %s Loaded\n%s\nhttp://%s:%d",
-                  VOIDSHELL_SEMVER, "VoidWhisper",
-                  g_ip_address, WEBSERVER_PORT);
+    notify_system("VoidShell %s Loaded\nNefarius fork (original: VoidWhisper)\nhttp://%s:%d",
+                  VOIDSHELL_SEMVER, g_ip_address, WEBSERVER_PORT);
 
     /* --- 14. Initial scan of all paths --- */
     scan_all_paths();
