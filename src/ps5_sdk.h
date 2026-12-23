@@ -74,6 +74,8 @@ int sceSystemServiceGetAppTitleId(int app_id, char *title_id_out, size_t size);
 
 /** Get the user-id of the currently logged-in foreground user. */
 int sceUserServiceGetForegroundUser(int *user_id_out);
+int sceUserServiceInitialize(const void *params);
+int sceUserServiceTerminate(void);
 
 /* ============================================================
  * libSceAppInstUtil — PKG installation

@@ -28,6 +28,7 @@
 #include "image_mount.h"
 #include "instance.h"
 #include "ps5_sdk.h"
+#include "launch.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -510,10 +511,11 @@ int main(void)
 
         if (launch_id[0] != '\0') {
             int foreground_user_id = -1;
-            int user_rc = sceUserServiceGetForegroundUser(&foreground_user_id);
-            if (user_rc < 0 || foreground_user_id == -1) {
-                log_debug("LAUNCH: no foreground user for %s (rc=0x%x)",
-                          launch_id, user_rc);
+            int user_rc = ps5_get_foreground_user(&foreground_user_id);
+            const char *error = launch_foreground_user_error(user_rc, foreground_user_id);
+            if (error) {
+                log_debug("LAUNCH: %s for %s (rc=0x%x)",
+                          error, launch_id, (unsigned int)user_rc);
             } else {
                 int rc = launch_app_ps5(launch_id, (unsigned int)foreground_user_id);
                 if (rc < 0)
@@ -554,6 +556,7 @@ int main(void)
     wake_main_loop();
     if (g_enable_web_server)
         pthread_join(g_tid_webserver, NULL);
+    ps5_launch_shutdown();
     image_mount_shutdown();
     pidfile_remove_if_owned(VOIDSHELL_PID_PATH, (int)getpid());
     return 0;

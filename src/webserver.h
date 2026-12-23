@@ -39,6 +39,11 @@ void scan_all_paths(void);
 void process_path(const char *dir_path);
 void refresh_library(void);
 
+/* Look up the current user, initializing UserService if the SDK requires it. */
+int ps5_get_foreground_user(int *user_id);
+/* Release UserService after the main loop and the REST launch worker stop. */
+void ps5_launch_shutdown(void);
+
 /* Launch title_id for user_id via sceSystemServiceLaunchApp. Serialized so an
  * async main-loop launch and a wait=1 worker cannot call the SDK together.
  * Returns the SDK result (app id when >= 0). */

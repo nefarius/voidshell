@@ -130,6 +130,35 @@ static void fill_elapsed(launch_result_t *result, const launch_ops_t *ops, long 
     result->elapsed_ms = (int)elapsed;
 }
 
+int launch_get_foreground_user(int *user_id, int *owns_service,
+                               int (*get_user)(int *), int (*initialize)(const void *))
+{
+    int rc;
+
+    *user_id = -1;
+    rc = get_user(user_id);
+    if (rc != LAUNCH_USER_NOT_INITIALIZED)
+        return rc;
+
+    rc = initialize(NULL);
+    if (rc == 0)
+        *owns_service = 1;
+    else if (rc != LAUNCH_USER_ALREADY_INITIALIZED)
+        return rc;
+
+    *user_id = -1;
+    return get_user(user_id);
+}
+
+const char *launch_foreground_user_error(int rc, int user_id)
+{
+    if (rc == LAUNCH_USER_NOT_LOGGED_IN || (rc >= 0 && user_id == -1))
+        return "no foreground user";
+    if (rc < 0)
+        return "foreground user lookup failed";
+    return NULL;
+}
+
 void launch_sync(const char *title_id, int timeout_ms, const launch_ops_t *ops,
                  launch_result_t *result)
 {
@@ -168,9 +197,10 @@ void launch_sync(const char *title_id, int timeout_ms, const launch_ops_t *ops,
 
     user_rc = ops->get_foreground_user(&user_id);
     result->sce_rc = user_rc;
-    if (user_rc < 0 || user_id == -1) {
-        result->outcome = LAUNCH_NO_USER;
-        result->error = "no foreground user";
+    result->error = launch_foreground_user_error(user_rc, user_id);
+    if (result->error) {
+        result->outcome = (user_rc >= 0 || user_rc == LAUNCH_USER_NOT_LOGGED_IN)
+            ? LAUNCH_NO_USER : LAUNCH_USER_SERVICE_FAILED;
         observe_running(ops, result);
         fill_elapsed(result, ops, start);
         return;
@@ -250,6 +280,7 @@ int launch_http_status(launch_outcome_t outcome)
     case LAUNCH_FAILED:
         return 500;
     case LAUNCH_NO_USER:
+    case LAUNCH_USER_SERVICE_FAILED:
     case LAUNCH_ABORTED:
         return 503;
     case LAUNCH_TIMEOUT:
