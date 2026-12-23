@@ -31,6 +31,7 @@
 #include "utils.h"
 #include "kernel.h"
 #include "install.h"
+#include "main.h"
 #include "webserver.h"
 #include "ps5_sdk.h"
 
@@ -59,8 +60,17 @@ char g_s_current_id[0x20]  = {0};
 int  g_s_current_state     = STATE_MENU;
 int  g_s_is_resume_event   = 0;
 int  g_s_in_control_center = 0;
-char g_sentinel_override   = 0;
-char g_in_rest_mode        = 0;
+_Atomic int g_sentinel_override = 0;
+_Atomic int g_in_rest_mode      = 0;
+
+static void sentinel_sleep_ms(int ms)
+{
+    while (ms > 0 && atomic_load(&g_running)) {
+        int slice = ms > 100 ? 100 : ms;
+        usleep((useconds_t)slice * 1000);
+        ms -= slice;
+    }
+}
 
 /* ============================================================
  * get_sentinel_delay  (addr 0x104c40)
@@ -71,11 +81,18 @@ char g_in_rest_mode        = 0;
 int get_sentinel_delay(const char *title_id)
 {
     int i;
+    int delay;
+
+    pthread_mutex_lock(&g_config_mutex);
+    delay = g_sentinel_default_delay;
     for (i = 0; i < g_sentinel_games_count; i++) {
-        if (strcasecmp(g_sentinel_games[i].titleId, title_id) == 0)
-            return g_sentinel_games[i].delayMs;
+        if (strcasecmp(g_sentinel_games[i].titleId, title_id) == 0) {
+            delay = g_sentinel_games[i].delayMs;
+            break;
+        }
     }
-    return g_sentinel_default_delay;
+    pthread_mutex_unlock(&g_config_mutex);
+    return delay;
 }
 
 /* ============================================================
@@ -84,11 +101,17 @@ int get_sentinel_delay(const char *title_id)
 bool is_sentinel_whitelisted(const char *title_id)
 {
     int i;
+    bool found = false;
+
+    pthread_mutex_lock(&g_config_mutex);
     for (i = 0; i < g_whitelist_count; i++) {
-        if (strcasecmp(g_whitelist[i], title_id) == 0)
-            return true;
+        if (strcasecmp(g_whitelist[i], title_id) == 0) {
+            found = true;
+            break;
+        }
     }
-    return false;
+    pthread_mutex_unlock(&g_config_mutex);
+    return found;
 }
 
 /* ============================================================
@@ -177,7 +200,11 @@ bool smart_wait(int delay_ms)
     ticks_total = delay_ms / 100;
     ticks_max   = (ticks_total < 1) ? 1 : ticks_total;
 
+    if (!atomic_load(&g_running))
+        return false;
     sceKernelUsleep(100000);
+    if (!atomic_load(&g_running))
+        return false;
 
     pthread_mutex_lock(&g_sentinel_mutex);
     cur_flag  = (char)(g_s_current_state != STATE_GAME);
@@ -188,13 +215,17 @@ bool smart_wait(int delay_ms)
         return false;
 
     for (i = 1; i < ticks_max; i++) {
-        if (g_sentinel_override)
+        if (!atomic_load(&g_running))
+            return false;
+        if (atomic_load(&g_sentinel_override))
             return (i >= ticks_total);
 
         if (i >= ticks_total)
             return true;
 
         sceKernelUsleep(100000);
+        if (!atomic_load(&g_running))
+            return false;
 
         pthread_mutex_lock(&g_sentinel_mutex);
         cur_flag  = (char)(g_s_current_state != STATE_GAME);
@@ -236,15 +267,29 @@ void *thread_klog_monitor(void *arg)
     klog_fd = open("/dev/klog", O_RDONLY);
     if (klog_fd < 0)
         return NULL;
+    if (klog_fd >= FD_SETSIZE) {
+        log_debug("KLOG: fd %d >= FD_SETSIZE, exiting monitor", klog_fd);
+        close(klog_fd);
+        return NULL;
+    }
 
-    while (g_running) {
+    while (atomic_load(&g_running)) {
+        int ready;
+
         FD_ZERO(&rfds);
         FD_SET(klog_fd, &rfds);
-        tv.tv_sec  = 2;
-        tv.tv_usec = 0;
+        tv.tv_sec  = 0;
+        tv.tv_usec = 500000;
 
-        if (select(klog_fd + 1, &rfds, NULL, NULL, &tv) <= 0)
+        ready = select(klog_fd + 1, &rfds, NULL, NULL, &tv);
+        if (ready == 0)
             continue;
+        if (ready < 0) {
+            if (errno == EINTR)
+                continue;
+            log_debug("KLOG: select failed (errno=%d), exiting monitor", errno);
+            break;
+        }
 
         nread = read(klog_fd, read_buf, sizeof(read_buf) - 1);
         if (nread < 1) {
@@ -265,13 +310,10 @@ void *thread_klog_monitor(void *arg)
                     strstr(line_buf, "timer_restore")                ||
                     strstr(line_buf, "apic_timer_recalibrate")) {
 
-                    if (g_in_rest_mode) {
-                        int w;
-                        g_in_rest_mode = 0;
+                    if (atomic_exchange(&g_in_rest_mode, 0)) {
                         log_debug("REST: Console waking from rest mode");
                         notify_system("VoidShell: Waking up...");
-                        for (w = 0; w < 100 && atomic_load(&g_running); w++)
-                            usleep(100000);
+                        sentinel_sleep_ms(10000);
                         if (atomic_load(&g_running))
                             restart_webserver();
                     }
@@ -280,8 +322,7 @@ void *thread_klog_monitor(void *arg)
                            strstr(line_buf, "Entering standby")           ||
                            strstr(line_buf, "sceKernelSuspend")) {
 
-                    if (!g_in_rest_mode) {
-                        g_in_rest_mode = 1;
+                    if (!atomic_exchange(&g_in_rest_mode, 1)) {
                         log_debug("REST: Console entering rest mode");
                     }
                 }
@@ -363,7 +404,9 @@ void *thread_sentinel_logic(void *arg)
 
     (void)arg;
 
-    sceKernelUsleep(5000000);
+    sentinel_sleep_ms(5000);
+    if (!atomic_load(&g_running))
+        return NULL;
 
     rc = (g_sysentvec != 0);
     if (!rc) {
@@ -382,11 +425,11 @@ void *thread_sentinel_logic(void *arg)
         }
     }
 
-    while (g_running) {
-        if (g_security_trip)
+    while (atomic_load(&g_running)) {
+        if (atomic_load(&g_security_trip))
             return NULL;
 
-        if (g_paused || !g_sentinel_enabled) {
+        if (atomic_load(&g_paused) || !g_sentinel_enabled) {
             /* While paused: ensure kstuff is ON, once */
             if (kstuff_was_disabled) {
                 if (g_sysentvec) {
@@ -400,11 +443,11 @@ void *thread_sentinel_logic(void *arg)
                 log_debug("SENTINEL: Paused (Kstuff Forced ON)");
                 kstuff_was_disabled = 0;
             }
-            sceKernelUsleep(1000000);
+            sentinel_sleep_ms(1000);
             continue;
         }
 
-        if (g_sentinel_override) {
+        if (atomic_load(&g_sentinel_override)) {
             /* Override: force kstuff ON, once */
             if (kstuff_was_disabled) {
                 if (g_sysentvec) {
@@ -417,7 +460,7 @@ void *thread_sentinel_logic(void *arg)
                 notify_system("System Secured (kstuff ON)");
                 kstuff_was_disabled = 0;
             }
-            sceKernelUsleep(1000000);
+            sentinel_sleep_ms(1000);
             continue;
         }
 
@@ -425,7 +468,8 @@ void *thread_sentinel_logic(void *arg)
         pthread_mutex_lock(&g_sentinel_mutex);
         cur_state  = g_s_current_state;
         is_resume  = g_s_is_resume_event;
-        strncpy(cur_id, g_s_current_id, sizeof(cur_id));
+        strncpy(cur_id, g_s_current_id, sizeof(cur_id) - 1);
+        cur_id[sizeof(cur_id) - 1] = '\0';
         {
             int in_cc = g_s_in_control_center;
             pthread_mutex_unlock(&g_sentinel_mutex);
@@ -527,8 +571,9 @@ void *thread_sentinel_logic(void *arg)
 
 update_prev:
         memcpy(prev_state_str, &cur_state, 4);
-        strncpy(prev_id, cur_id, sizeof(prev_id));
-        sceKernelUsleep(100000);
+        strncpy(prev_id, cur_id, sizeof(prev_id) - 1);
+        prev_id[sizeof(prev_id) - 1] = '\0';
+        sentinel_sleep_ms(100);
     }
 
     return NULL;
@@ -576,8 +621,9 @@ int list_processes(process_cb cb, void *ctx)
     end = buf + buf_len;
     while (p < end) {
         int entry_size;
+        int pid;
         if ((size_t)(end - p) < sizeof(int)) break;
-        entry_size = *(int *)p;
+        memcpy(&entry_size, p, sizeof(entry_size));
         if (entry_size < 0x1bf + 1 || (size_t)entry_size > (size_t)(end - p)) break;
 
         /* Process name is at offset 0x1BF (from decompile: (char*)entry + 0x1bf), at most 19 chars */
@@ -588,7 +634,7 @@ int list_processes(process_cb cb, void *ctx)
         pname[copy_len] = '\0';
 
         /* PID is at offset 0x48 in kinfo_proc (p->ki_pid) */
-        int pid = *(int *)(p + 0x48);
+        memcpy(&pid, p + 0x48, sizeof(pid));
         count++;
         if (cb(pid, pname, ctx)) break;
         p += entry_size;
@@ -649,20 +695,20 @@ int kill_process(int pid)
  * ============================================================
  * Spawn thread_repair_worker in a detached thread with 1 MB stack.
  */
-static volatile int g_repair_in_progress = 0;
+static _Atomic int g_repair_in_progress = 0;
 
 void trigger_repair(void)
 {
     pthread_t      tid;
     pthread_attr_t attr;
 
-    if (__sync_lock_test_and_set(&g_repair_in_progress, 1))
+    if (atomic_exchange(&g_repair_in_progress, 1))
         return;
 
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 0x100000);
     if (pthread_create(&tid, &attr, thread_repair_worker, NULL) != 0)
-        g_repair_in_progress = 0;
+        atomic_store(&g_repair_in_progress, 0);
     else
         pthread_detach(tid);
     pthread_attr_destroy(&attr);
@@ -731,7 +777,7 @@ void *thread_repair_worker(void *arg)
     dir = opendir("/user/app");
     if (!dir) goto cleanup;
 
-    while ((entry = readdir(dir)) != NULL) {
+    while (atomic_load(&g_running) && (entry = readdir(dir)) != NULL) {
         if (entry->d_name[0] == '.') continue;
         if (strlen(entry->d_name) <= 8) continue;
 
@@ -785,10 +831,11 @@ cleanup:
     free(appmeta_path); free(icon_appmeta); free(snd_appmeta); free(pic_appmeta);
     free(icon_app); free(pic_app); free(snd_app);
 
-    if (repaired)
+    if (repaired && atomic_load(&g_running))
         respring_shell();
 
-    g_cmd_rescan = 1;
-    g_repair_in_progress = 0;
+    atomic_store(&g_cmd_rescan, 1);
+    wake_main_loop();
+    atomic_store(&g_repair_in_progress, 0);
     return NULL;
 }

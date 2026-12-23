@@ -95,15 +95,22 @@ const char *DEFAULT_SCAN_PATHS[] = {
  * ============================================================
  * Write to g_pkg_status_log AND append to /user/data/void_install.log.
  */
+static pthread_mutex_t g_pkg_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+#define PKG_INSTALL_LOG     "/user/data/void_install.log"
+#define PKG_INSTALL_LOG_1   "/user/data/void_install.log.1"
+#define PKG_INSTALL_LOG_MAX (256 * 1024)
+
 void pkg_log(const char *fmt, ...)
 {
-    char    msg[1024];
-    char    timebuf[64];
-    time_t  now;
+    char       msg[1024];
+    char       timebuf[64];
+    time_t     now;
     struct tm  tm_buf;
     struct tm *tm_info;
-    FILE   *fp;
-    va_list ap;
+    struct stat st;
+    FILE      *fp;
+    va_list    ap;
 
     va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
@@ -114,14 +121,23 @@ void pkg_log(const char *fmt, ...)
     g_pkg_status_log[sizeof(g_pkg_status_log) - 1] = '\0';
     pthread_mutex_unlock(&g_pkg_mutex);
 
-    fp = fopen("/user/data/void_install.log", "a");
-    if (!fp) return;
-
-    now = time(NULL);
-    tm_info = localtime_r(&now, &tm_buf);
-    strftime(timebuf, sizeof(timebuf), "%H:%M:%S", tm_info);
-    fprintf(fp, "[%s] %s\n", timebuf, msg);
-    fclose(fp);
+    pthread_mutex_lock(&g_pkg_log_mutex);
+    if (stat(PKG_INSTALL_LOG, &st) == 0 && st.st_size >= PKG_INSTALL_LOG_MAX) {
+        unlink(PKG_INSTALL_LOG_1);
+        rename(PKG_INSTALL_LOG, PKG_INSTALL_LOG_1);
+    }
+    fp = fopen(PKG_INSTALL_LOG, "a");
+    if (fp) {
+        now = time(NULL);
+        tm_info = localtime_r(&now, &tm_buf);
+        if (tm_info)
+            strftime(timebuf, sizeof(timebuf), "%H:%M:%S", tm_info);
+        else
+            snprintf(timebuf, sizeof(timebuf), "??:??:??");
+        fprintf(fp, "[%s] %s\n", timebuf, msg);
+        fclose(fp);
+    }
+    pthread_mutex_unlock(&g_pkg_log_mutex);
 }
 
 static pthread_mutex_t g_web_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -421,118 +437,6 @@ static int proc_json_cb(int pid, const char *name, void *ctx)
     return 0;
 }
 
-/*
- * Completes a small POST in `request` (capacity `cap`, `*received` bytes so far): keeps reading until the
- * declared Content-Length (required, at most 64) is present. Returns the body start and sets *body_len,
- * or NULL when the length is missing, too large, or the connection ends first.
- */
-#define SMALL_BODY_DEADLINE_MS 5000
-
-/* Milliseconds left until `deadline` (CLOCK_MONOTONIC, in ms); 0 when it has passed. */
-static long ms_until(long long deadline)
-{
-    struct timespec now;
-    long long       left;
-
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    left = deadline - ((long long)now.tv_sec * 1000 + now.tv_nsec / 1000000);
-    return left > 0 ? (long)left : 0;
-}
-
-/*
- * Strict Content-Length value: optional blanks, decimal digits only, optional blanks, then the end of the
- * header line. Returns -1 for anything else (so "5abc" or "-1" is not read as 5 or accepted).
- */
-static long parse_content_length(const char *value, const char *line_end)
-{
-    long len = 0;
-    int  digits = 0;
-
-    while (value < line_end && (*value == ' ' || *value == '\t')) value++;
-    while (value < line_end && *value >= '0' && *value <= '9') {
-        len = len * 10 + (*value - '0');
-        if (len > 1000000) return -1;
-        value++;
-        digits++;
-    }
-    while (value < line_end && (*value == ' ' || *value == '\t')) value++;
-    return (digits > 0 && value == line_end) ? len : -1;
-}
-
-static const char *read_small_body(int sock, char *request, unsigned int *received, size_t cap, long *body_len)
-{
-    struct timespec start;
-    long long       deadline;
-
-    /* One fixed deadline for the whole request: a client that trickles bytes does not get more time. */
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    deadline = (long long)start.tv_sec * 1000 + start.tv_nsec / 1000000 + SMALL_BODY_DEADLINE_MS;
-
-    for (;;) {
-        char *sep = strstr(request, "\r\n\r\n");
-        if (sep) {
-            long  len = -1;
-            char *p;
-
-            for (p = request; p < sep; p++) {
-                if ((p == request || p[-1] == '\n') && strncasecmp(p, "Content-Length:", 15) == 0) {
-                    char *eol = strstr(p, "\r\n");
-                    len = parse_content_length(p + 15, eol ? eol : sep);
-                    break;
-                }
-            }
-            if (len < 0 || len > 64) return NULL;
-            if (*received >= (unsigned int)((sep + 4 - request) + len)) {
-                *body_len = len;
-                return sep + 4;
-            }
-        }
-
-        if (*received >= cap - 1) return NULL;
-        {
-            long           left = ms_until(deadline);
-            fd_set         rfds;
-            struct timeval tv;
-            int            n;
-
-            if (left <= 0) return NULL;
-            FD_ZERO(&rfds);
-            FD_SET(sock, &rfds);
-            tv.tv_sec  = left / 1000;
-            tv.tv_usec = (left % 1000) * 1000;
-            if (select(sock + 1, &rfds, NULL, NULL, &tv) <= 0) return NULL;
-
-            n = recv(sock, request + *received, cap - 1 - *received, 0);
-            if (n < 1) return NULL;
-            *received += (unsigned int)n;
-            request[*received] = '\0';
-        }
-    }
-}
-
-/*
- * True when the request headers carry `X-VoidShell-Request: 1`. A browser cannot add that header to a
- * cross-origin request without a CORS preflight, which this server never approves, so a web page
- * cannot trigger state-changing calls that require it.
- */
-static int has_request_marker(const char *request)
-{
-    const char *end = strstr(request, "\r\n\r\n");
-    const char *p;
-
-    if (!end) return 0;
-    for (p = request; p < end; p++) {
-        if (p == request || p[-1] == '\n') {
-            if (strncasecmp(p, "X-VoidShell-Request:", 20) == 0) {
-                p += 20;
-                while (p < end && (*p == ' ' || *p == '\t')) p++;
-                return p < end && *p == '1' && (p + 1 == end || p[1] == '\r' || p[1] == ' ');
-            }
-        }
-    }
-    return 0;
-}
-
 /* ============================================================
  * serve_dashboard  (addr 0x1071d0)
  * ============================================================
@@ -570,13 +474,29 @@ void serve_dashboard(int sock)
         return;
     }
 
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return; }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+        return;
+    }
     sz = ftell(fp);
-    if (sz < 0) { fclose(fp); return; }
-    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return; }
+    if (sz < 0 || sz > (8 * 1024 * 1024) || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+        return;
+    }
     buf = malloc((size_t)sz + 1);
-    if (!buf) { fclose(fp); return; }
-    if (fread(buf, 1, (size_t)sz, fp) != (size_t)sz) { free(buf); fclose(fp); return; }
+    if (!buf) {
+        fclose(fp);
+        send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+        return;
+    }
+    if (sz > 0 && fread(buf, 1, (size_t)sz, fp) != (size_t)sz) {
+        free(buf);
+        fclose(fp);
+        send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+        return;
+    }
     buf[sz] = '\0';
     fclose(fp);
 
@@ -615,10 +535,17 @@ void serve_asset(int sock, const char *title_id, const char *asset_type)
         return;
     }
 
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return; }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+        return;
+    }
     sz = ftell(fp);
-    if (sz < 0) { fclose(fp); return; }
-    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return; }
+    if (sz < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+        return;
+    }
 
     snprintf(header, sizeof(header),
              "HTTP/1.1 200 OK\r\n"
@@ -809,15 +736,32 @@ void process_path(const char *dir_path)
  * ============================================================ */
 void scan_all_paths(void)
 {
-    int i;
+    char (*custom_paths)[0x400] = NULL;
+    int  custom_count = 0;
+    int  i;
 
     /* Default scan paths */
-    for (i = 0; DEFAULT_SCAN_PATHS[i] != NULL; i++)
+    for (i = 0; DEFAULT_SCAN_PATHS[i] != NULL && atomic_load(&g_running); i++)
         process_path(DEFAULT_SCAN_PATHS[i]);
 
-    /* User-defined custom paths from config */
-    for (i = 0; i < g_custom_paths_count; i++)
-        process_path(g_custom_paths[i]);
+    /* Snapshot user-defined custom paths from config under mutex */
+    custom_paths = calloc(MAX_CUSTOM_PATHS, sizeof(*custom_paths));
+    if (!custom_paths)
+        return;
+
+    pthread_mutex_lock(&g_config_mutex);
+    custom_count = g_custom_paths_count;
+    if (custom_count < 0) custom_count = 0;
+    if (custom_count > MAX_CUSTOM_PATHS) custom_count = MAX_CUSTOM_PATHS;
+    for (i = 0; i < custom_count; i++) {
+        strncpy(custom_paths[i], g_custom_paths[i], sizeof(custom_paths[i]) - 1);
+        custom_paths[i][sizeof(custom_paths[i]) - 1] = '\0';
+    }
+    pthread_mutex_unlock(&g_config_mutex);
+
+    for (i = 0; i < custom_count && atomic_load(&g_running); i++)
+        process_path(custom_paths[i]);
+    free(custom_paths);
 }
 
 /* ============================================================
@@ -998,33 +942,50 @@ int send_payload(const char *filename)
     char *buf;
     int   sock;
     struct sockaddr_in addr;
-    int   rc;
+    struct timeval tv;
+    int   ok = 0;
 
     snprintf(path, sizeof(path), "/data/voidshell/payloads/%s", filename);
     fp = fopen(path, "rb");
     if (!fp) return false;
 
-    fseek(fp, 0, SEEK_END); sz = ftell(fp); fseek(fp, 0, SEEK_SET);
-    buf = malloc(sz);
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return false; }
+    sz = ftell(fp);
+    if (sz <= 0 || sz > (64 * 1024 * 1024) || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return false;
+    }
+    buf = malloc((size_t)sz);
     if (!buf) { fclose(fp); return false; }
-    fread(buf, 1, sz, fp);
+    if (fread(buf, 1, (size_t)sz, fp) != (size_t)sz) {
+        free(buf);
+        fclose(fp);
+        return false;
+    }
     fclose(fp);
 
     sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) { free(buf); return false; }
+
+    tv.tv_sec = 10;
+    tv.tv_usec = 0;
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
     addr.sin_port        = htons(ELFLDR_PORT);
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
 
-    rc = connect(sock, (struct sockaddr *)&addr, sizeof(addr));
-    if (rc >= 0)
-        send_all(sock, buf, (size_t)sz);
+    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+        send_all(sock, buf, (size_t)sz) == 0) {
+        shutdown(sock, SHUT_WR);
+        ok = 1;
+    }
 
     close(sock);
     free(buf);
-    return (rc >= 0);
+    return ok;
 }
 
 /* ============================================================
@@ -1053,15 +1014,15 @@ static int write_all_fd(int fd, const char *buf, size_t len)
 
 void handle_pkg_upload_optimized(int sock, char *request, int request_len)
 {
-    char  filename[256] = {0};
-    char  tmp_path[512];
-    long  content_length = -1;
-    char *p;
-    long  bytes_written = 0;
-    char *tmp_buf;
-    int   fd;
+    char       filename[256] = {0};
+    char       tmp_path[512];
+    long long  content_length = -1;
+    char      *body_start;
+    long long  bytes_written = 0;
+    char      *tmp_buf;
+    int        fd;
     http_request_t req;
-    char name_q[256];
+    char       name_q[256];
 
     /* Handle OPTIONS preflight */
     if (strncmp(request, "OPTIONS", 7) == 0) {
@@ -1084,21 +1045,17 @@ void handle_pkg_upload_optimized(int sock, char *request, int request_len)
         return;
     }
 
-    p = request;
-    while (*p) {
-        if (strncasecmp(p, "Content-Length:", 15) == 0) {
-            content_length = atol(p + 15);
-            break;
-        }
-        p++;
-    }
-
-    if (content_length <= 0) {
+    body_start = strstr(request, "\r\n\r\n");
+    if (!body_start ||
+        http_parse_content_length_header(request, (size_t)(body_start - request),
+                                         &content_length) != 0 ||
+        content_length <= 0) {
         pkg_log("Error: Invalid Content-Length");
         send_cors_response(sock, "400 Bad Request", "text/plain", "Missing Size");
         close(sock);
         return;
     }
+    body_start += 4;
 
     snprintf(tmp_path, sizeof(tmp_path), "%s/%s",
              "/user/data/void_tmp", filename);
@@ -1117,29 +1074,19 @@ void handle_pkg_upload_optimized(int sock, char *request, int request_len)
     }
 
     {
-        char *body_start = strstr(request, "\r\n\r\n");
-        if (!body_start) {
-            close(fd);
-            unlink(tmp_path);
-            close(sock);
-            return;
-        }
-        body_start += 4;
-        {
-            int initial_len = request_len - (int)(body_start - request);
-            if (initial_len > 0) {
-                if (initial_len > content_length)
-                    initial_len = (int)content_length;
-                if (write_all_fd(fd, body_start, (size_t)initial_len) != 0) {
-                    close(fd);
-                    unlink(tmp_path);
-                    send_cors_response(sock, "500 Internal Server Error", "application/json",
-                                       "{\"status\":\"fail\"}");
-                    close(sock);
-                    return;
-                }
-                bytes_written = initial_len;
+        long long initial_len = (long long)request_len - (long long)(body_start - request);
+        if (initial_len > 0) {
+            if (initial_len > content_length)
+                initial_len = content_length;
+            if (write_all_fd(fd, body_start, (size_t)initial_len) != 0) {
+                close(fd);
+                unlink(tmp_path);
+                send_cors_response(sock, "500 Internal Server Error", "application/json",
+                                   "{\"status\":\"fail\"}");
+                close(sock);
+                return;
             }
+            bytes_written = initial_len;
         }
     }
 
@@ -1152,11 +1099,11 @@ void handle_pkg_upload_optimized(int sock, char *request, int request_len)
         close(sock);
         return;
     }
-    while (bytes_written < content_length) {
-        size_t want = (size_t)(content_length - bytes_written);
+    while (bytes_written < content_length &&
+           atomic_load(&g_running) && !atomic_load(&g_pkg_stop)) {
+        long long remaining = content_length - bytes_written;
+        size_t want = remaining > (512 * 1024) ? (512 * 1024) : (size_t)remaining;
         ssize_t n;
-        if (want > 512 * 1024)
-            want = 512 * 1024;
         n = recv(sock, tmp_buf, want, 0);
         if (n < 0 && errno == EINTR)
             continue;
@@ -1189,12 +1136,54 @@ void handle_pkg_upload_optimized(int sock, char *request, int request_len)
         pthread_t  tid;
         char      *path_copy = strdup(tmp_path);
         if (path_copy) {
-            pthread_create(&tid, NULL, thread_installer_worker, path_copy);
-            pthread_detach(tid);
+            if (pthread_create(&tid, NULL, thread_installer_worker, path_copy) == 0)
+                pthread_detach(tid);
+            else
+                free(path_copy);
         }
     }
 
     close(sock);
+}
+
+static void append_pkg_dir_entries(const char *dir_path, strbuf_t *sb, int *first)
+{
+    DIR           *dir;
+    struct dirent *entry;
+    struct stat    st;
+    char           path[1024];
+
+    dir = opendir(dir_path);
+    if (!dir)
+        return;
+
+    while ((entry = readdir(dir)) != NULL) {
+        char *ext;
+        char  entry_buf[2560];
+        strbuf_t eb;
+
+        if (entry->d_name[0] == '.') continue;
+        ext = strrchr(entry->d_name, '.');
+        if (!ext || strcasecmp(ext, ".pkg") != 0) continue;
+
+        snprintf(path, sizeof(path), "%s/%s", dir_path, entry->d_name);
+        if (stat(path, &st) != 0) continue;
+
+        strbuf_init(&eb, entry_buf, sizeof(entry_buf));
+        if (!*first)
+            strbuf_append(&eb, ",");
+        strbuf_append(&eb, "{\"name\":\"");
+        strbuf_append_json_escaped(&eb, entry->d_name);
+        strbuf_append(&eb, "\",\"path\":\"");
+        strbuf_append_json_escaped(&eb, path);
+        strbuf_appendf(&eb, "\",\"size\":\"%.2f MB\"}",
+                       (double)st.st_size / (1024.0 * 1024.0));
+        if (eb.overflow || sb->len + eb.len + 3 > sb->cap)
+            break;
+        strbuf_append(sb, entry_buf);
+        *first = 0;
+    }
+    closedir(dir);
 }
 
 /* ============================================================
@@ -1213,75 +1202,45 @@ void scan_pkgs_to_json(void)
         NULL
     };
 
-    DIR           *dir;
-    struct dirent *entry;
-    struct stat    st;
-    char           path[1024];
-    int            first = 1;
-    int            i;
-    strbuf_t       sb;
+    char   (*custom_paths)[0x400] = NULL;
+    int      custom_count = 0;
+    char    *tmp;
+    int      first = 1;
+    int      i;
+    strbuf_t sb;
 
-    pthread_mutex_lock(&g_pkg_mutex);
-    strbuf_init(&sb, g_pkg_list_json, sizeof(g_pkg_list_json));
+    tmp = malloc(sizeof(g_pkg_list_json));
+    if (!tmp)
+        return;
+
+    custom_paths = calloc(MAX_CUSTOM_PATHS, sizeof(*custom_paths));
+    if (custom_paths) {
+        pthread_mutex_lock(&g_config_mutex);
+        custom_count = g_custom_paths_count;
+        if (custom_count < 0) custom_count = 0;
+        if (custom_count > MAX_CUSTOM_PATHS) custom_count = MAX_CUSTOM_PATHS;
+        for (i = 0; i < custom_count; i++) {
+            strncpy(custom_paths[i], g_custom_paths[i], sizeof(custom_paths[i]) - 1);
+            custom_paths[i][sizeof(custom_paths[i]) - 1] = '\0';
+        }
+        pthread_mutex_unlock(&g_config_mutex);
+    }
+
+    strbuf_init(&sb, tmp, sizeof(g_pkg_list_json));
     strbuf_append(&sb, "{\"files\":[");
 
-    for (i = 0; PKG_SCAN_PATHS[i] != NULL; i++) {
-        dir = opendir(PKG_SCAN_PATHS[i]);
-        if (!dir) continue;
-
-        while ((entry = readdir(dir)) != NULL) {
-            char *ext;
-
-            if (entry->d_name[0] == '.') continue;
-            ext = strrchr(entry->d_name, '.');
-            if (!ext || strcasecmp(ext, ".pkg") != 0) continue;
-
-            snprintf(path, sizeof(path), "%s/%s", PKG_SCAN_PATHS[i], entry->d_name);
-            if (stat(path, &st) != 0) continue;
-
-            if (!first)
-                strbuf_append(&sb, ",");
-            strbuf_append(&sb, "{\"name\":\"");
-            strbuf_append_json_escaped(&sb, entry->d_name);
-            strbuf_append(&sb, "\",\"path\":\"");
-            strbuf_append_json_escaped(&sb, path);
-            strbuf_appendf(&sb, "\",\"size\":\"%.2f MB\"}",
-                           (double)st.st_size / (1024.0 * 1024.0));
-            first = 0;
-        }
-        closedir(dir);
-    }
-
-    pthread_mutex_lock(&g_config_mutex);
-    for (i = 0; i < g_custom_paths_count; i++) {
-        dir = opendir(g_custom_paths[i]);
-        if (!dir) continue;
-
-        while ((entry = readdir(dir)) != NULL) {
-            char *ext;
-            if (entry->d_name[0] == '.') continue;
-            ext = strrchr(entry->d_name, '.');
-            if (!ext || strcasecmp(ext, ".pkg") != 0) continue;
-
-            snprintf(path, sizeof(path), "%s/%s", g_custom_paths[i], entry->d_name);
-            if (stat(path, &st) != 0) continue;
-
-            if (!first)
-                strbuf_append(&sb, ",");
-            strbuf_append(&sb, "{\"name\":\"");
-            strbuf_append_json_escaped(&sb, entry->d_name);
-            strbuf_append(&sb, "\",\"path\":\"");
-            strbuf_append_json_escaped(&sb, path);
-            strbuf_appendf(&sb, "\",\"size\":\"%.2f MB\"}",
-                           (double)st.st_size / (1024.0 * 1024.0));
-            first = 0;
-        }
-        closedir(dir);
-    }
-    pthread_mutex_unlock(&g_config_mutex);
+    for (i = 0; PKG_SCAN_PATHS[i] != NULL; i++)
+        append_pkg_dir_entries(PKG_SCAN_PATHS[i], &sb, &first);
+    for (i = 0; i < custom_count; i++)
+        append_pkg_dir_entries(custom_paths[i], &sb, &first);
+    free(custom_paths);
 
     strbuf_append(&sb, "]}");
+
+    pthread_mutex_lock(&g_pkg_mutex);
+    memcpy(g_pkg_list_json, tmp, sb.len + 1);
     pthread_mutex_unlock(&g_pkg_mutex);
+    free(tmp);
 }
 
 /* ============================================================
@@ -1384,6 +1343,7 @@ void handle_client(int sock)
     if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/stats") == 0) {
         char json[1024];
         char uptime[64];
+        char ip_copy[sizeof(g_ip_address)];
         char active_game[0x20];
         char running_app[0x20];
         char running_json[0x40];
@@ -1392,6 +1352,9 @@ void handle_client(int sock)
         char firmware[8];
         uint32_t fw;
         int cpu, soc;
+        int total, ps5, ps4;
+        int fan_active, fan_target, session_count;
+        int paused;
         strbuf_t sb;
 
         pthread_mutex_lock(&g_stats_mutex);
@@ -1399,7 +1362,26 @@ void handle_client(int sock)
         soc = g_temp_soc;
         strncpy(uptime, g_sys_uptime, sizeof(uptime) - 1);
         uptime[sizeof(uptime) - 1] = '\0';
+        memcpy(ip_copy, g_ip_address, sizeof(ip_copy));
+        ip_copy[sizeof(ip_copy) - 1] = '\0';
         pthread_mutex_unlock(&g_stats_mutex);
+
+        pthread_mutex_lock(&g_lib_mutex);
+        total = g_stat_total;
+        ps5 = g_stat_ps5;
+        ps4 = g_stat_ps4;
+        pthread_mutex_unlock(&g_lib_mutex);
+
+        pthread_mutex_lock(&g_config_mutex);
+        fan_active = g_fan_enabled;
+        fan_target = g_fan_target_temp;
+        pthread_mutex_unlock(&g_config_mutex);
+
+        pthread_mutex_lock(&g_session_mutex);
+        session_count = g_session_count;
+        pthread_mutex_unlock(&g_session_mutex);
+
+        paused = atomic_load(&g_paused);
 
         pthread_mutex_lock(&g_sentinel_mutex);
         strncpy(active_game, g_s_current_id, sizeof(active_game) - 1);
@@ -1426,17 +1408,17 @@ void handle_client(int sock)
         strbuf_init(&sb, json, sizeof(json));
         strbuf_appendf(&sb,
                        "{\"total\":%d,\"ps5\":%d,\"ps4\":%d,\"cpu\":%d,\"soc\":%d,\"sys_uptime\":\"",
-                       g_stat_total, g_stat_ps5, g_stat_ps4, cpu, soc);
+                       total, ps5, ps4, cpu, soc);
         strbuf_append_json_escaped(&sb, uptime);
         strbuf_append(&sb, "\",\"active_game\":\"");
         strbuf_append_json_escaped(&sb, active_game);
         strbuf_appendf(&sb, "\",\"running_app\":%s,\"state\":\"", running_json);
         strbuf_append_json_escaped(&sb, state_str);
-        strbuf_appendf(&sb, "\",\"paused\":%s,\"ip\":\"", g_paused ? "true" : "false");
-        strbuf_append_json_escaped(&sb, g_ip_address);
+        strbuf_appendf(&sb, "\",\"paused\":%s,\"ip\":\"", paused ? "true" : "false");
+        strbuf_append_json_escaped(&sb, ip_copy);
         strbuf_appendf(&sb,
                        "\",\"fan_active\":%s,\"fan_target\":%d,\"session_count\":%d,\"version\":\"%s\",\"semver\":\"",
-                       g_fan_enabled ? "true" : "false", g_fan_target_temp, g_session_count,
+                       fan_active ? "true" : "false", fan_target, session_count,
                        VOIDSHELL_VERSION);
         strbuf_append_json_escaped(&sb, VOIDSHELL_SEMVER);
         strbuf_append(&sb, "\",\"firmware\":\"");
@@ -1459,19 +1441,26 @@ void handle_client(int sock)
         strbuf_append(&sb, "{\"games\":[");
         for (i = 0; i < g_lib_count; i++) {
             const library_entry_t *slot = &g_library[i];
+            char entry_buf[1024];
+            strbuf_t eb;
+
+            strbuf_init(&eb, entry_buf, sizeof(entry_buf));
             if (i > 0)
-                strbuf_append(&sb, ",");
-            strbuf_append(&sb, "{\"id\":\"");
-            strbuf_append_json_escaped(&sb, slot->titleId);
-            strbuf_append(&sb, "\",\"name\":\"");
-            strbuf_append_json_escaped(&sb, slot->titleName);
-            strbuf_append(&sb, "\",\"type\":\"");
-            strbuf_append_json_escaped(&sb, slot->type);
-            strbuf_append(&sb, "\",\"version\":\"");
-            strbuf_append_json_escaped(&sb, slot->contentVersion);
-            strbuf_append(&sb, "\",\"region\":\"");
-            strbuf_append_json_escaped(&sb, slot->regionCode);
-            strbuf_appendf(&sb, "\",\"exists\":%s}", slot->exists ? "true" : "false");
+                strbuf_append(&eb, ",");
+            strbuf_append(&eb, "{\"id\":\"");
+            strbuf_append_json_escaped(&eb, slot->titleId);
+            strbuf_append(&eb, "\",\"name\":\"");
+            strbuf_append_json_escaped(&eb, slot->titleName);
+            strbuf_append(&eb, "\",\"type\":\"");
+            strbuf_append_json_escaped(&eb, slot->type);
+            strbuf_append(&eb, "\",\"version\":\"");
+            strbuf_append_json_escaped(&eb, slot->contentVersion);
+            strbuf_append(&eb, "\",\"region\":\"");
+            strbuf_append_json_escaped(&eb, slot->regionCode);
+            strbuf_appendf(&eb, "\",\"exists\":%s}", slot->exists ? "true" : "false");
+            if (eb.overflow || sb.len + eb.len + 3 > sb.cap)
+                break;
+            strbuf_append(&sb, entry_buf);
         }
         strbuf_append(&sb, "]}");
         pthread_mutex_unlock(&g_lib_mutex);
@@ -1499,6 +1488,9 @@ void handle_client(int sock)
                 bool enabled = false;
                 int delay = 0;
                 int j;
+                char entry_buf[768];
+                strbuf_t eb;
+
                 if (entry->d_name[0] == '.') continue;
                 ext = strrchr(entry->d_name, '.');
                 if (!ext) continue;
@@ -1513,12 +1505,17 @@ void handle_client(int sock)
                     }
                 }
                 pthread_mutex_unlock(&g_config_mutex);
+
+                strbuf_init(&eb, entry_buf, sizeof(entry_buf));
                 if (!first)
-                    strbuf_append(&sb, ",");
-                strbuf_append(&sb, "{\"name\":\"");
-                strbuf_append_json_escaped(&sb, entry->d_name);
-                strbuf_appendf(&sb, "\",\"enabled\":%s,\"delay\":%d}",
+                    strbuf_append(&eb, ",");
+                strbuf_append(&eb, "{\"name\":\"");
+                strbuf_append_json_escaped(&eb, entry->d_name);
+                strbuf_appendf(&eb, "\",\"enabled\":%s,\"delay\":%d}",
                                enabled ? "true" : "false", delay);
+                if (eb.overflow || sb.len + eb.len + 3 > sb.cap)
+                    break;
+                strbuf_append(&sb, entry_buf);
                 first = 0;
             }
             closedir(dir);
@@ -1623,94 +1620,140 @@ void handle_client(int sock)
     }
 
     if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/rescan") == 0) {
-        g_cmd_rescan = 1;
+        atomic_store(&g_cmd_rescan, 1);
         wake_main_loop();
         reply_json(sock, 200, "{\"status\":\"ok\"}");
         goto done;
     }
 
     if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/pause") == 0) {
-        const char *msg;
-        g_paused ^= 1;
-        msg = g_paused ? "Scanner Paused" : "Scanner Resumed";
-        notify_system("%s", msg);
+        int now_paused = atomic_fetch_xor(&g_paused, 1) ^ 1;
+        notify_system("%s", now_paused ? "Scanner Paused" : "Scanner Resumed");
         reply_json(sock, 200, "{\"status\":\"ok\"}");
         goto done;
     }
 
     if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/config_raw") == 0) {
-        FILE *fp = fopen("/data/voidshell/config.ini", "r");
+        FILE *fp;
+        char *buf = NULL;
+        long sz = -1;
+        int had_file = 0;
+        int ok = 0;
+
+        pthread_mutex_lock(&g_config_mutex);
+        fp = fopen("/data/voidshell/config.ini", "r");
         if (fp) {
-            long sz;
-            char *buf;
-            if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); goto done; }
-            sz = ftell(fp);
-            if (sz < 0) { fclose(fp); goto done; }
-            if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); goto done; }
-            buf = malloc((size_t)sz + 1);
-            if (buf) {
-                if (fread(buf, 1, (size_t)sz, fp) == (size_t)sz)
-                    send_http_response(sock, 200, "text/plain", buf, sz, 1, 0);
-                free(buf);
+            had_file = 1;
+            if (fseek(fp, 0, SEEK_END) == 0) {
+                sz = ftell(fp);
+                if (sz >= 0 && sz <= (1024 * 1024) && fseek(fp, 0, SEEK_SET) == 0) {
+                    buf = malloc((size_t)sz + 1);
+                    if (buf && (sz == 0 || fread(buf, 1, (size_t)sz, fp) == (size_t)sz)) {
+                        buf[sz] = '\0';
+                        ok = 1;
+                    }
+                }
             }
             fclose(fp);
-        } else {
-            send_http_response(sock, 200, "text/plain", "", 0, 1, 0);
         }
+        pthread_mutex_unlock(&g_config_mutex);
+
+        if (!had_file)
+            send_http_response(sock, 200, "text/plain", "", 0, 1, 0);
+        else if (ok)
+            send_http_response(sock, 200, "text/plain", buf, sz, 1, 0);
+        else
+            send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+        free(buf);
         goto done;
     }
 
     if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/save_ini") == 0) {
+        int saved = 0;
         FILE *fp;
+
         pthread_mutex_lock(&g_config_mutex);
-        fp = fopen("/data/voidshell/config.ini", "w");
+        fp = fopen("/data/voidshell/config.ini.tmp", "wb");
         if (fp) {
-            fwrite(req.body, 1, req.body_len, fp);
-            fclose(fp);
+            int write_ok = (req.body_len == 0 ||
+                            fwrite(req.body, 1, req.body_len, fp) == req.body_len);
+            if (write_ok && fflush(fp) == 0)
+                fsync(fileno(fp));
+            else
+                write_ok = 0;
+            if (fclose(fp) != 0)
+                write_ok = 0;
+            if (write_ok && rename("/data/voidshell/config.ini.tmp",
+                                   "/data/voidshell/config.ini") == 0) {
+                saved = 1;
+            } else {
+                unlink("/data/voidshell/config.ini.tmp");
+            }
         }
         pthread_mutex_unlock(&g_config_mutex);
-        if (fp)
+
+        if (saved) {
             load_config();
-        reply_json(sock, 200, "{\"status\":\"ok\"}");
+            reply_json(sock, 200, "{\"status\":\"ok\"}");
+        } else {
+            reply_json(sock, 500, "{\"status\":\"error\"}");
+        }
         goto done;
     }
 
     if ((strcmp(req.method, "GET") == 0 || strcmp(req.method, "POST") == 0) &&
         strcmp(req.path, "/api/logs/clear") == 0) {
-        FILE *fp = fopen("/data/voidshell/logs/debug.log", "w");
-        if (fp) fclose(fp);
+        log_clear_debug();
         reply_json(sock, 200, "{\"status\":\"cleared\"}");
         goto done;
     }
 
     if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/logs") == 0) {
-        FILE *fp = fopen("/data/voidshell/logs/debug.log", "r");
+        FILE *fp;
+        char *buf = NULL;
+        size_t n = 0;
+        int had_file = 0;
+        int ok = 0;
+
+        log_lock();
+        fp = fopen("/data/voidshell/logs/debug.log", "r");
         if (fp) {
             long sz, start_off = 0, to_read;
-            char *buf;
-            if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); goto done; }
-            sz = ftell(fp);
-            if (sz < 0) { fclose(fp); goto done; }
-            to_read = sz > 64000 ? 64000 : sz;
-            start_off = sz - to_read;
-            if (fseek(fp, start_off, SEEK_SET) != 0) { fclose(fp); goto done; }
-            buf = malloc((size_t)to_read + 1);
-            if (buf) {
-                size_t n = fread(buf, 1, (size_t)to_read, fp);
-                buf[n] = '\0';
-                send_http_response(sock, 200, "text/plain", buf, (long)n, 1, 0);
-                free(buf);
+            had_file = 1;
+            if (fseek(fp, 0, SEEK_END) == 0) {
+                sz = ftell(fp);
+                if (sz >= 0) {
+                    to_read = sz > 64000 ? 64000 : sz;
+                    start_off = sz - to_read;
+                    if (fseek(fp, start_off, SEEK_SET) == 0) {
+                        buf = malloc((size_t)to_read + 1);
+                        if (buf) {
+                            n = fread(buf, 1, (size_t)to_read, fp);
+                            buf[n] = '\0';
+                            ok = 1;
+                        }
+                    }
+                }
             }
             fclose(fp);
-        } else {
-            send_http_response(sock, 200, "text/plain", "No logs yet.", 12, 1, 0);
         }
+        log_unlock();
+
+        if (!had_file)
+            send_http_response(sock, 200, "text/plain", "No logs yet.", 12, 1, 0);
+        else if (ok)
+            send_http_response(sock, 200, "text/plain", buf, (long)n, 1, 0);
+        else
+            send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+        free(buf);
         goto done;
     }
 
     if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/cache/save") == 0) {
         char filename[256] = {0};
         char cache_path[512];
+        int saved = 0;
+
         if (http_query_get(req.query, "name", filename, sizeof(filename)) == 0)
             http_url_decode(filename);
         if (!http_safe_filename(filename)) {
@@ -1722,11 +1765,18 @@ void handle_client(int sock)
         {
             FILE *fp = fopen(cache_path, "wb");
             if (fp) {
-                fwrite(req.body, 1, req.body_len, fp);
-                fclose(fp);
+                int write_ok = (req.body_len == 0 ||
+                                fwrite(req.body, 1, req.body_len, fp) == req.body_len);
+                if (fclose(fp) == 0 && write_ok)
+                    saved = 1;
+                else
+                    unlink(cache_path);
             }
         }
-        reply_json(sock, 200, "{\"status\":\"ok\"}");
+        if (saved)
+            reply_json(sock, 200, "{\"status\":\"ok\"}");
+        else
+            reply_json(sock, 500, "{\"status\":\"error\"}");
         goto done;
     }
 
@@ -1806,10 +1856,17 @@ void handle_client(int sock)
         pthread_mutex_lock(&g_session_mutex);
         strbuf_appendf(&sb, "{\"count\":%d,\"installed\":[", g_session_count);
         for (i = 0; i < g_session_count && i < 200; i++) {
-            if (i) strbuf_append(&sb, ",");
-            strbuf_append(&sb, "\"");
-            strbuf_append_json_escaped(&sb, g_session_installed[i]);
-            strbuf_append(&sb, "\"");
+            char entry_buf[128];
+            strbuf_t eb;
+
+            strbuf_init(&eb, entry_buf, sizeof(entry_buf));
+            if (i) strbuf_append(&eb, ",");
+            strbuf_append(&eb, "\"");
+            strbuf_append_json_escaped(&eb, g_session_installed[i]);
+            strbuf_append(&eb, "\"");
+            if (eb.overflow || sb.len + eb.len + 3 > sb.cap)
+                break;
+            strbuf_append(&sb, entry_buf);
         }
         strbuf_append(&sb, "]}");
         pthread_mutex_unlock(&g_session_mutex);
@@ -1828,9 +1885,15 @@ void handle_client(int sock)
     }
 
     if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/images") == 0) {
-        static char img_json[MAX_IMAGE_MOUNTS * 256 + 8];
-        int len = image_mount_list_json(img_json, (int)sizeof(img_json));
+        char *img_json = malloc(0x20000);
+        int len;
+        if (!img_json) {
+            send_http_response(sock, 500, "text/plain", "Internal Server Error", 21, 1, 0);
+            goto done;
+        }
+        len = image_mount_list_json(img_json, 0x20000);
         send_http_response(sock, 200, "application/json", img_json, len, 1, 0);
+        free(img_json);
         goto done;
     }
 
@@ -2189,12 +2252,14 @@ void *thread_pkg_server(void *arg)
         /* Read headers first; uploads stream the body themselves. */
         {
             size_t cap = 8192;
+            long long deadline = ps5_now_ms() + HTTP_READ_DEADLINE_MS;
             buf = malloc(cap);
             if (!buf) { close(client_fd); continue; }
             n = 0;
             buf[0] = '\0';
             while (!strstr(buf, "\r\n\r\n")) {
                 ssize_t got;
+                if (ps5_now_ms() >= deadline) break;
                 if (n + 1 >= cap) {
                     char *grown;
                     if (cap >= 65536) break;
@@ -2204,105 +2269,138 @@ void *thread_pkg_server(void *arg)
                     buf = grown;
                 }
                 got = recv(client_fd, buf + n, cap - 1 - n, 0);
+                if (got < 0 && errno == EINTR) continue;
                 if (got <= 0) break;
                 n += (size_t)got;
                 buf[n] = '\0';
             }
-        }
-        if (n < 1 || !strstr(buf, "\r\n\r\n")) {
-            free(buf);
-            close(client_fd);
-            continue;
-        }
 
-        if (http_parse_request_line(buf, &req) != 0) {
-            send_cors_response(client_fd, "400 Bad Request", "text/plain", "");
-            free(buf);
-            close(client_fd);
-            continue;
-        }
+            if (n < 1 || !strstr(buf, "\r\n\r\n")) {
+                free(buf);
+                close(client_fd);
+                continue;
+            }
 
-        if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/upload") == 0) {
-            handle_pkg_upload_optimized(client_fd, buf, (int)n);
-            free(buf);
-            continue;
-        }
-
-        /* Finish reading the declared body for the remaining POST routes. */
-        rc = 0;
-        if (strcmp(req.method, "POST") == 0) {
-            char *full = NULL;
-            size_t full_len = 0;
-            /* Re-read is unnecessary if headers already include the body; copy what we have
-             * and keep receiving until Content-Length is satisfied. */
-            if (http_parse_headers(buf, n, &req) != 0) {
+            if (http_parse_request_line(buf, &req) != 0) {
                 send_cors_response(client_fd, "400 Bad Request", "text/plain", "");
                 free(buf);
                 close(client_fd);
                 continue;
             }
-            if (req.content_length > 0) {
-                size_t have = n - (size_t)(req.body - buf);
-                while (have < (size_t)req.content_length) {
-                    ssize_t got;
-                    char *grown;
-                    if (n + 1 >= 65536) break;
-                    grown = realloc(buf, n + 4096);
-                    if (!grown) break;
-                    buf = grown;
-                    got = recv(client_fd, buf + n, 4095, 0);
-                    if (got <= 0) break;
-                    n += (size_t)got;
-                    buf[n] = '\0';
-                    have += (size_t)got;
-                }
-                if (http_parse_headers(buf, n, &req) != 0 ||
-                    req.body_len < (size_t)req.content_length) {
+
+            if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/upload") == 0) {
+                handle_pkg_upload_optimized(client_fd, buf, (int)n);
+                free(buf);
+                continue;
+            }
+
+            /* Finish reading the declared body for the remaining POST routes. */
+            rc = 0;
+            if (strcmp(req.method, "POST") == 0) {
+                if (http_parse_headers(buf, n, &req) != 0) {
                     send_cors_response(client_fd, "400 Bad Request", "text/plain", "");
                     free(buf);
                     close(client_fd);
                     continue;
                 }
+                if (req.content_length > 0) {
+                    size_t header_bytes = (size_t)(req.body - buf);
+                    size_t want_total = header_bytes + (size_t)req.content_length;
+                    if (want_total >= 65536) {
+                        send_cors_response(client_fd, "413 Payload Too Large", "text/plain", "");
+                        free(buf);
+                        close(client_fd);
+                        continue;
+                    }
+                    while (n < want_total) {
+                        ssize_t got;
+                        if (ps5_now_ms() >= deadline) break;
+                        if (n + 1 >= cap) {
+                            size_t ncap = cap * 2;
+                            char *grown;
+                            if (ncap > 65536) ncap = 65536;
+                            if (ncap <= cap) break;
+                            grown = realloc(buf, ncap);
+                            if (!grown) break;
+                            buf = grown;
+                            cap = ncap;
+                        }
+                        got = recv(client_fd, buf + n, cap - 1 - n, 0);
+                        if (got < 0 && errno == EINTR) continue;
+                        if (got <= 0) break;
+                        n += (size_t)got;
+                        buf[n] = '\0';
+                    }
+                    if (http_parse_headers(buf, n, &req) != 0 ||
+                        req.body_len < (size_t)req.content_length) {
+                        send_cors_response(client_fd, "400 Bad Request", "text/plain", "");
+                        free(buf);
+                        close(client_fd);
+                        continue;
+                    }
+                }
+                (void)rc;
             }
-            (void)full;
-            (void)full_len;
-            (void)rc;
         }
 
         if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/status") == 0) {
             char status_copy[0x400];
             pthread_mutex_lock(&g_pkg_mutex);
             memcpy(status_copy, g_pkg_status_log, sizeof(status_copy));
+            status_copy[sizeof(status_copy) - 1] = '\0';
             pthread_mutex_unlock(&g_pkg_mutex);
             send_http_response(client_fd, 200, "text/plain", status_copy,
                                (long)strlen(status_copy), 1, 1);
 
         } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/list") == 0) {
+            char *list_copy;
+            size_t list_len = 0;
+
             scan_pkgs_to_json();
-            pthread_mutex_lock(&g_pkg_mutex);
-            send_http_response(client_fd, 200, "application/json", g_pkg_list_json,
-                               (long)strlen(g_pkg_list_json), 1, 1);
-            pthread_mutex_unlock(&g_pkg_mutex);
+            list_copy = malloc(sizeof(g_pkg_list_json));
+            if (list_copy) {
+                pthread_mutex_lock(&g_pkg_mutex);
+                list_len = strlen(g_pkg_list_json);
+                memcpy(list_copy, g_pkg_list_json, list_len + 1);
+                pthread_mutex_unlock(&g_pkg_mutex);
+                send_http_response(client_fd, 200, "application/json", list_copy,
+                                   (long)list_len, 1, 1);
+                free(list_copy);
+            } else {
+                send_cors_response(client_fd, "500 Internal Server Error", "application/json",
+                                   "{\"status\":\"error\"}");
+            }
 
         } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/install_existing") == 0) {
             char path[1024];
+            size_t plen;
+            int valid_pkg;
+
             copy_body_trim(&req, path, sizeof(path));
             if (path[0] == '"') {
-                size_t plen = strlen(path);
+                plen = strlen(path);
                 if (plen >= 2 && path[plen - 1] == '"')
                     path[plen - 1] = '\0';
                 memmove(path, path + 1, strlen(path + 1) + 1);
             }
-            if (path[0] != '\0') {
+            plen = strlen(path);
+            valid_pkg = (path[0] == '/' && strstr(path, "..") == NULL &&
+                         plen > 4 && strcasecmp(path + plen - 4, ".pkg") == 0);
+            if (!valid_pkg) {
+                send_cors_response(client_fd, "400 Bad Request", "application/json",
+                                   "{\"status\":\"error\"}");
+            } else {
                 pthread_t tid;
                 char *path2 = strdup(path);
                 if (path2) {
-                    pthread_create(&tid, NULL, thread_installer_worker, path2);
-                    pthread_detach(tid);
+                    if (pthread_create(&tid, NULL, thread_installer_worker, path2) == 0)
+                        pthread_detach(tid);
+                    else
+                        free(path2);
                 }
+                send_cors_response(client_fd, "200 OK", "application/json",
+                                   "{\"status\":\"ok\"}");
             }
-            send_cors_response(client_fd, "200 OK", "application/json",
-                               "{\"status\":\"ok\"}");
 
         } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/install_url") == 0) {
             char url[1024];
@@ -2310,16 +2408,21 @@ void *thread_pkg_server(void *arg)
             copy_body_trim(&req, url, sizeof(url));
             url_end = strpbrk(url, "\"'} \r\n");
             if (url_end) *url_end = '\0';
-            if (url[0] != '\0') {
+            if (!http_is_http_url(url)) {
+                send_cors_response(client_fd, "400 Bad Request", "application/json",
+                                   "{\"status\":\"error\"}");
+            } else {
                 pthread_t tid;
                 char *dup = strdup(url);
                 if (dup) {
-                    pthread_create(&tid, NULL, thread_installer_worker, dup);
-                    pthread_detach(tid);
+                    if (pthread_create(&tid, NULL, thread_installer_worker, dup) == 0)
+                        pthread_detach(tid);
+                    else
+                        free(dup);
                 }
+                send_cors_response(client_fd, "200 OK", "application/json",
+                                   "{\"status\":\"ok\"}");
             }
-            send_cors_response(client_fd, "200 OK", "application/json",
-                               "{\"status\":\"ok\"}");
 
         } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/delete") == 0) {
             char path[1024];

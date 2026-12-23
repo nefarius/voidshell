@@ -129,10 +129,10 @@ extern char g_custom_paths[MAX_CUSTOM_PATHS][0x400];
  * Runtime state globals
  * ---------------------------------------------------------- */
 extern _Atomic int   g_running;       /* main loop guard (1 = run)          */
-extern volatile char g_paused;        /* scanner paused flag                */
-extern volatile char g_cmd_rescan;    /* command: trigger rescan            */
+extern _Atomic int   g_paused;        /* scanner paused flag                */
+extern _Atomic int   g_cmd_rescan;    /* command: trigger rescan            */
 extern char          g_cmd_launch_id[0x20]; /* command: title ID to launch  */
-extern volatile char g_library_dirty; /* set when library needs refresh     */
+extern _Atomic int   g_library_dirty; /* set when library needs refresh     */
 extern char          g_ip_address[0x20]; /* detected local IP               */
 extern int           g_session_count; /* number of apps installed this session */
 
@@ -148,12 +148,12 @@ extern pthread_mutex_t g_pkg_mutex;
 /* ----------------------------------------------------------
  * Sentinel state (protected by g_sentinel_mutex)
  * ---------------------------------------------------------- */
-extern char g_s_current_id[0x20];      /* title ID of foreground game       */
-extern int  g_s_current_state;         /* 0x454d4147 = "GAME", 0x554e454d = "MENU" */
-extern int  g_s_is_resume_event;       /* non-zero on resume               */
-extern int  g_s_in_control_center;     /* 1 when control centre is open    */
-extern char g_sentinel_override;       /* manual override flag             */
-extern char g_in_rest_mode;            /* console in rest/suspend mode     */
+extern char        g_s_current_id[0x20];      /* title ID of foreground game       */
+extern int         g_s_current_state;         /* 0x454d4147 = "GAME", 0x554e454d = "MENU" */
+extern int         g_s_is_resume_event;       /* non-zero on resume               */
+extern int         g_s_in_control_center;     /* 1 when control centre is open    */
+extern _Atomic int g_sentinel_override;       /* manual override flag             */
+extern _Atomic int g_in_rest_mode;            /* console in rest/suspend mode     */
 
 /* ----------------------------------------------------------
  * Library / stats
@@ -176,7 +176,7 @@ extern uint64_t g_sysentvec_ps4;  /* same for PS4-compat sysentvec          */
 extern uint64_t KERNEL_ADDRESS_DATA_BASE; /* kernel data base (kstuff)      */
 
 /* Security trip wire — set if exploit fails */
-extern char g_security_trip;
+extern _Atomic int g_security_trip;
 
 /* ----------------------------------------------------------
  * PKG server

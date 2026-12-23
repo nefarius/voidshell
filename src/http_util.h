@@ -61,12 +61,14 @@ int  http_parse_request_line(const char *req, http_request_t *out);
 int  http_read_request(int sock, char **buf, size_t *len, size_t max_body);
 
 int  http_parse_headers(char *buf, size_t len, http_request_t *req);
+int  http_parse_content_length_header(const char *headers, size_t headers_len, long long *out_len);
 int  http_header_equals(const http_request_t *req, const char *name, const char *value);
 int  http_query_get(const char *query, const char *key, char *out, size_t out_size);
 void http_url_decode(char *s);
 
 int  http_safe_filename(const char *name);
 int  http_safe_title_id(const char *id);
+int  http_is_http_url(const char *url);
 int  http_path_is_pkg_in_scan_dir(const char *path);
 
 const char *http_status_text(int status);

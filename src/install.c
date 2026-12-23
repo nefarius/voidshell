@@ -107,34 +107,46 @@ void copy_assets_to_appmeta(const char *src_dir, const char *title_id)
 }
 
 /* ---- copy_dir  (0x101ea0) ---- */
-void copy_dir(const char *src, const char *dst)
+static void copy_dir_depth(const char *src, const char *dst, int depth)
 {
     DIR *dir; struct dirent *entry; struct stat st; char sp[1024], dp[1024];
-    if (g_paused) return;
+    if (depth <= 0 || atomic_load(&g_paused) || !atomic_load(&g_running)) return;
     mkdir(dst, 0777);
     dir = opendir(src); if (!dir) return;
-    while (!g_paused && (entry = readdir(dir)) != NULL) {
+    while (!atomic_load(&g_paused) && atomic_load(&g_running) &&
+           (entry = readdir(dir)) != NULL) {
         if (strcmp(entry->d_name,".")==0 || strcmp(entry->d_name,"..")==0) continue;
         snprintf(sp,sizeof(sp),"%s/%s",src,entry->d_name);
         snprintf(dp,sizeof(dp),"%s/%s",dst,entry->d_name);
-        if (stat(sp,&st)!=0) continue;
-        if (S_ISDIR(st.st_mode)) copy_dir(sp,dp); else copy_file(sp,dp);
+        if (lstat(sp,&st)!=0) continue;
+        if (S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) copy_dir_depth(sp,dp,depth-1);
+        else if (S_ISREG(st.st_mode)) copy_file(sp,dp);
     }
     closedir(dir);
+}
+
+void copy_dir(const char *src, const char *dst)
+{
+    copy_dir_depth(src, dst, 16);
 }
 
 /* ---- get_game_info_extended  (0x101370) ---- */
 int get_game_info_extended(const char *app_path, void *info_out)
 {
     game_info_t *info = (game_info_t *)info_out;
-    char pp[1024]; FILE *fp; long sz; char *buf; const char *ts;
+    char pp[1024]; FILE *fp; long sz; size_t nread; char *buf; const char *ts;
 
     snprintf(pp, sizeof(pp), "%s/sce_sys/param.json", app_path);
     fp = fopen(pp, "rb"); if (!fp) return -1;
-    fseek(fp,0,SEEK_END); sz=ftell(fp); fseek(fp,0,SEEK_SET);
-    if (sz<=0||sz>0x4FFFFF) { fclose(fp); return -1; }
-    buf = malloc(sz+1); if (!buf) { fclose(fp); return -1; }
-    fread(buf,1,sz,fp); buf[sz]='\0'; fclose(fp);
+    if (fseek(fp,0,SEEK_END)!=0) { fclose(fp); return -1; }
+    sz=ftell(fp);
+    if (sz<=0||sz>0x4FFFFF || fseek(fp,0,SEEK_SET)!=0) { fclose(fp); return -1; }
+    buf = malloc((size_t)sz+1); if (!buf) { fclose(fp); return -1; }
+    nread = fread(buf,1,(size_t)sz,fp);
+    fclose(fp);
+    if (nread == 0) { free(buf); return -1; }
+    buf[nread]='\0';
 
     if (extract_json_string(buf,"titleId",   info->titleId,   0x20)!=0)
         extract_json_string(buf,"title_id",  info->titleId,   0x20);
@@ -143,9 +155,9 @@ int get_game_info_extended(const char *app_path, void *info_out)
         extract_json_string(buf,"titleName", info->titleName, 0x100);
     if (extract_json_string(buf,"contentVersion",info->contentVersion,0x10)!=0)
         if (extract_json_string(buf,"masterVersion",info->contentVersion,0x10)!=0)
-            strncpy(info->contentVersion,"01.00",0x10);
-    if (strlen(info->titleId)>=4) { strncpy(info->regionCode,info->titleId,4); info->regionCode[4]='\0'; }
-    else strncpy(info->regionCode,"UNKN",5);
+            snprintf(info->contentVersion, 0x10, "01.00");
+    if (strlen(info->titleId)>=4) { memcpy(info->regionCode,info->titleId,4); info->regionCode[4]='\0'; }
+    else snprintf(info->regionCode, sizeof(info->regionCode), "UNKN");
     free(buf);
     return (info->titleId[0]!='\0') ? 0 : -1;
 }
@@ -207,7 +219,7 @@ static int exec_bound_update(sqlite3 *db, const char *sql, const char *tid)
 /* ---- update_app_db  (0x101770) ---- */
 void update_app_db(const char *tid)
 {
-    sqlite3 *db;
+    sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
     char tables[10][0x100];
     int table_count = 0;
@@ -215,8 +227,11 @@ void update_app_db(const char *tid)
 
     if (!g_enable_db_patch || !tid || tid[0] == '\0')
         return;
-    if (sqlite3_open_v2("/system_data/priv/mms/app.db", &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK)
+    if (sqlite3_open_v2("/system_data/priv/mms/app.db", &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
+        if (db)
+            sqlite3_close(db);
         return;
+    }
     sqlite3_busy_timeout(db, 3000);
 
     sqlite3_exec(db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
@@ -349,12 +364,15 @@ void mount_and_install(const char *src_path, const char *tid,
     }
     snprintf(hist,sizeof(hist),"/data/voidshell/history/%s",tid);
     if (access(hist,F_OK)!=0) {
-        sceKernelUsleep(2000000);
+        for (int w = 0; w < 20 && atomic_load(&g_running); w++)
+            usleep(100000);
+        if (!atomic_load(&g_running))
+            return;
         update_app_db(tid);
         FILE *fp=fopen(hist,"w");
         if(fp){fputs(src_path,fp);fclose(fp);}
     }
-    g_library_dirty=1;
+    atomic_store(&g_library_dirty, 1);
 }
 
 /* ---- thread_installer_worker  (0x105e80) ---- */

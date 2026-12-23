@@ -726,6 +726,67 @@ static void test_http_socket_modes(void)
           "EBADF triggers listener rebind");
 }
 
+static void test_http_validation_and_binary_body(void)
+{
+    long long cl = -1;
+    const char *hdr_ok = "POST /upload?name=game.pkg HTTP/1.1\r\nContent-Length: 5368709120\r\n";
+    const char *hdr_garbage = "POST /upload HTTP/1.1\r\nContent-Length: 123abc\r\n";
+    const char *hdr_neg = "POST /upload HTTP/1.1\r\nContent-Length: -42\r\n";
+    const char *hdr_body_only = "POST /upload HTTP/1.1\r\nHost: x\r\n\r\nContent-Length: 99\r\n";
+    const char *sep = strstr(hdr_body_only, "\r\n\r\n");
+    int sv[2] = { -1, -1 };
+
+    CHECK(http_parse_content_length_header(hdr_ok, strlen(hdr_ok), &cl) == 0 &&
+          cl == 5368709120LL,
+          "http_parse_content_length_header parses >4GB PKG length");
+    CHECK(http_parse_content_length_header(hdr_garbage, strlen(hdr_garbage), &cl) != 0,
+          "http_parse_content_length_header rejects trailing garbage");
+    CHECK(http_parse_content_length_header(hdr_neg, strlen(hdr_neg), &cl) != 0,
+          "http_parse_content_length_header rejects negative length");
+    CHECK(sep != NULL &&
+          http_parse_content_length_header(hdr_body_only, (size_t)(sep - hdr_body_only), &cl) != 0,
+          "http_parse_content_length_header ignores Content-Length past headers");
+
+    CHECK(http_is_http_url("http://192.168.1.5:8000/game.pkg"),
+          "http_is_http_url accepts http URL");
+    CHECK(http_is_http_url("https://example.com/path/a.pkg"),
+          "http_is_http_url accepts https URL");
+    CHECK(!http_is_http_url("/user/app/file.pkg"),
+          "http_is_http_url rejects local file path");
+    CHECK(!http_is_http_url("file:///etc/passwd"),
+          "http_is_http_url rejects file scheme");
+    CHECK(!http_is_http_url("http://"),
+          "http_is_http_url rejects empty host");
+    CHECK(!http_is_http_url("http://example.com/a b.pkg"),
+          "http_is_http_url rejects whitespace");
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+        const char head[] = "POST /api/cache/save?name=t.png HTTP/1.1\r\nContent-Length: 6\r\n\r\n";
+        const char bin_body[6] = { 'A', '\0', 'B', '\0', 'C', 'D' };
+        char *buf = NULL;
+        size_t len = 0;
+        http_request_t req;
+
+        CHECK(write(sv[1], head, sizeof(head) - 1) == (ssize_t)(sizeof(head) - 1),
+              "write binary request headers");
+        CHECK(write(sv[1], bin_body, 3) == 3, "write first binary body chunk");
+        CHECK(write(sv[1], bin_body + 3, 3) == 3, "write second binary body chunk");
+        shutdown(sv[1], SHUT_WR);
+
+        CHECK(http_read_request(sv[0], &buf, &len, HTTP_MAX_BODY) == 0,
+              "http_read_request reads chunked binary body with NUL bytes");
+        if (buf) {
+            CHECK(http_parse_headers(buf, len, &req) == 0 &&
+                  req.body_len == 6 &&
+                  memcmp(req.body, bin_body, 6) == 0,
+                  "parsed binary body matches exact bytes across NULs");
+            free(buf);
+        }
+        close(sv[0]);
+        close(sv[1]);
+    }
+}
+
 static void test_logging(void)
 {
     struct stat st;
@@ -736,6 +797,9 @@ static void test_logging(void)
     for (i = 0; i < 8000; i++)
         log_debug("rotation line %d with padding XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", i);
     CHECK(stat("build/logs/debug.log.1", &st) == 0, "debug.log rotates at 256 KB");
+    log_clear_debug();
+    CHECK(stat("build/logs/debug.log", &st) == 0 && st.st_size == 0,
+          "log_clear_debug truncates debug.log cleanly");
 }
 
 int main(void)
@@ -748,6 +812,7 @@ int main(void)
     test_split_http();
     test_max_body_http();
     test_http_socket_modes();
+    test_http_validation_and_binary_body();
     test_config();
     test_pidfile();
     test_proc_name();

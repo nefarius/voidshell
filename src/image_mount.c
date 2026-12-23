@@ -14,6 +14,7 @@
 #include "types.h"
 #include "logging.h"
 #include "utils.h"
+#include "http_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -421,7 +422,14 @@ static bool unmount_image(const char *file_path, int unit_id,
  * ============================================================ */
 static bool mount_image(const char *file_path, image_fs_type_e fs_type)
 {
-    bool mount_read_only = g_img_mount_ro;
+    bool mount_read_only;
+    char backend_cfg[16];
+
+    pthread_mutex_lock(&g_config_mutex);
+    mount_read_only = g_img_mount_ro;
+    strncpy(backend_cfg, g_img_backend, sizeof(backend_cfg) - 1);
+    backend_cfg[sizeof(backend_cfg) - 1] = '\0';
+    pthread_mutex_unlock(&g_config_mutex);
 
     /* Skip if already cached */
     pthread_mutex_lock(&g_img_mutex);
@@ -483,7 +491,7 @@ static bool mount_image(const char *file_path, image_fs_type_e fs_type)
 
     /* Choose backend based on config */
     attach_backend_e attach_backend = ATTACH_BACKEND_LVD;
-    if (strcasecmp(g_img_backend, "md") == 0)
+    if (strcasecmp(backend_cfg, "md") == 0)
         attach_backend = ATTACH_BACKEND_MD;
 
     int  ret     = -1;
@@ -708,8 +716,12 @@ void image_mount_init(void)
  * ============================================================ */
 void image_mount_scan(void)
 {
+    char (*scan_paths)[1024] = NULL;
+    int  scan_count;
+    int  stability_wait;
+
     /* Prune cache entries whose source file is gone */
-    for (int k = 0; k < MAX_IMAGE_MOUNTS; k++) {
+    for (int k = 0; k < MAX_IMAGE_MOUNTS && atomic_load(&g_running); k++) {
         char path[1024];
         int unit_id;
         attach_backend_e backend;
@@ -729,20 +741,36 @@ void image_mount_scan(void)
             log_debug("  [IMG] Source removed, unmounting: %s", path);
             if (unmount_image(path, unit_id, backend)) {
                 pthread_mutex_lock(&g_img_mutex);
-                image_cache[k].valid = false;
+                if (image_cache[k].valid && strcmp(image_cache[k].path, path) == 0)
+                    image_cache[k].valid = false;
                 pthread_mutex_unlock(&g_img_mutex);
             }
         }
     }
 
+    scan_paths = calloc(16, sizeof(*scan_paths));
+    if (!scan_paths)
+        return;
+
+    pthread_mutex_lock(&g_config_mutex);
+    scan_count = g_img_scan_paths_count;
+    if (scan_count < 0) scan_count = 0;
+    if (scan_count > 16) scan_count = 16;
+    for (int pi = 0; pi < scan_count; pi++) {
+        strncpy(scan_paths[pi], g_img_scan_paths[pi], sizeof(scan_paths[pi]) - 1);
+        scan_paths[pi][sizeof(scan_paths[pi]) - 1] = '\0';
+    }
+    stability_wait = g_img_stability_wait;
+    pthread_mutex_unlock(&g_config_mutex);
+
     /* Scan each configured path */
-    for (int pi = 0; pi < g_img_scan_paths_count; pi++) {
-        const char *scan_dir = g_img_scan_paths[pi];
+    for (int pi = 0; pi < scan_count && atomic_load(&g_running); pi++) {
+        const char *scan_dir = scan_paths[pi];
         DIR *d = opendir(scan_dir);
         if (!d) continue;
 
         struct dirent *entry;
-        while ((entry = readdir(d)) != NULL) {
+        while (atomic_load(&g_running) && (entry = readdir(d)) != NULL) {
             if (entry->d_name[0] == '.') continue;
 
             char full_path[1024];
@@ -756,7 +784,7 @@ void image_mount_scan(void)
             struct stat st;
             if (stat(full_path, &st) != 0) continue;
             time_t now = time(NULL);
-            if ((now - st.st_mtime) < g_img_stability_wait) {
+            if ((now - st.st_mtime) < stability_wait) {
                 log_debug("  [IMG] %s not yet stable, skipping",
                           entry->d_name);
                 continue;
@@ -766,6 +794,7 @@ void image_mount_scan(void)
         }
         closedir(d);
     }
+    free(scan_paths);
 }
 
 /* ============================================================
@@ -792,7 +821,8 @@ void image_mount_shutdown(void)
         if (!valid) continue;
         (void)unmount_image(path, unit_id, backend);
         pthread_mutex_lock(&g_img_mutex);
-        image_cache[k].valid = false;
+        if (image_cache[k].valid && strcmp(image_cache[k].path, path) == 0)
+            image_cache[k].valid = false;
         pthread_mutex_unlock(&g_img_mutex);
     }
 }
@@ -802,38 +832,40 @@ void image_mount_shutdown(void)
  * ============================================================ */
 int image_mount_list_json(char *buf, int bufsz)
 {
-    int off = 0;
-    off += snprintf(buf + off, bufsz - off, "[");
+    strbuf_t sb;
     bool first = true;
+
+    if (!buf || bufsz <= 0)
+        return 0;
+    if (bufsz < 3) {
+        buf[0] = '\0';
+        return 0;
+    }
+
+    strbuf_init(&sb, buf, (size_t)bufsz);
+    strbuf_append(&sb, "[");
     pthread_mutex_lock(&g_img_mutex);
     for (int k = 0; k < MAX_IMAGE_MOUNTS; k++) {
+        char entry_buf[4608];
+        strbuf_t eb;
+
         if (!image_cache[k].valid) continue;
-        if (off >= bufsz)
+        strbuf_init(&eb, entry_buf, sizeof(entry_buf));
+        strbuf_appendf(&eb, "%s{\"path\":\"", first ? "" : ",");
+        strbuf_append_json_escaped(&eb, image_cache[k].path);
+        strbuf_append(&eb, "\",\"mount_point\":\"");
+        strbuf_append_json_escaped(&eb, image_cache[k].mount_point);
+        strbuf_appendf(&eb, "\",\"backend\":\"%s\",\"unit\":%d}",
+                       image_cache[k].backend == ATTACH_BACKEND_LVD ? "lvd" : "md",
+                       image_cache[k].unit_id);
+        if (eb.overflow || sb.len + eb.len + 2 > sb.cap)
             break;
-        {
-            char esc_path[2048];
-            char esc_mount[2048];
-            json_escape(esc_path, image_cache[k].path, sizeof(esc_path));
-            json_escape(esc_mount, image_cache[k].mount_point, sizeof(esc_mount));
-            off += snprintf(buf + off, (size_t)(bufsz - off),
-                "%s{\"path\":\"%s\",\"mount_point\":\"%s\","
-                "\"backend\":\"%s\",\"unit\":%d}",
-                first ? "" : ",",
-                esc_path,
-                esc_mount,
-                image_cache[k].backend == ATTACH_BACKEND_LVD ? "lvd" : "md",
-                image_cache[k].unit_id);
-        }
+        strbuf_append(&sb, entry_buf);
         first = false;
-        if (off >= bufsz) {
-            off = bufsz - 1;
-            break;
-        }
     }
     pthread_mutex_unlock(&g_img_mutex);
-    if (off < bufsz)
-        off += snprintf(buf + off, (size_t)(bufsz - off), "]");
-    return off;
+    strbuf_append(&sb, "]");
+    return (int)sb.len;
 }
 
 /* ============================================================
@@ -861,7 +893,8 @@ bool image_mount_unmount_by_path(const char *path)
         bool ok = unmount_image(cached, unit_id, backend);
         if (ok) {
             pthread_mutex_lock(&g_img_mutex);
-            image_cache[k].valid = false;
+            if (image_cache[k].valid && strcmp(image_cache[k].path, cached) == 0)
+                image_cache[k].valid = false;
             pthread_mutex_unlock(&g_img_mutex);
         }
         return ok;

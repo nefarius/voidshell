@@ -48,7 +48,23 @@
 
 static pthread_mutex_t g_main_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_main_cond  = PTHREAD_COND_INITIALIZER;
+static clockid_t       g_main_clock = CLOCK_REALTIME;
 static unsigned        g_main_wake_gen;
+
+static void init_main_cond(void)
+{
+    pthread_condattr_t attr;
+
+    if (pthread_condattr_init(&attr) != 0)
+        return;
+#ifdef CLOCK_MONOTONIC
+    if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+        pthread_cond_init(&g_main_cond, &attr) == 0) {
+        g_main_clock = CLOCK_MONOTONIC;
+    }
+#endif
+    pthread_condattr_destroy(&attr);
+}
 
 void wake_main_loop(void)
 {
@@ -74,31 +90,6 @@ static void on_shutdown_signal(int sig)
     atomic_store(&g_running, 0);
 }
 
-static void wait_main_loop_ms(int timeout_ms)
-{
-    while (timeout_ms > 0 && atomic_load(&g_running)) {
-        struct timespec ts;
-        int slice = timeout_ms > 1000 ? 1000 : timeout_ms;
-        int rc;
-
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += slice / 1000;
-        ts.tv_nsec += (long)(slice % 1000) * 1000000L;
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_sec += 1;
-            ts.tv_nsec -= 1000000000L;
-        }
-        pthread_mutex_lock(&g_main_mutex);
-        rc = 0;
-        if (atomic_load(&g_running))
-            rc = pthread_cond_timedwait(&g_main_cond, &g_main_mutex, &ts);
-        pthread_mutex_unlock(&g_main_mutex);
-        if (rc == 0)
-            return;
-        timeout_ms -= slice;
-    }
-}
-
 /* Wait for the scan interval, but return immediately if wake_main_loop()
  * ran after `seen_gen` was sampled. That covers a launch or rescan that
  * arrives while the main thread is scanning and not yet waiting. */
@@ -106,10 +97,10 @@ static void wait_main_loop_until(int timeout_ms, unsigned seen_gen)
 {
     while (timeout_ms > 0 && atomic_load(&g_running)) {
         struct timespec ts;
-        int slice = timeout_ms > 1000 ? 1000 : timeout_ms;
+        int slice = timeout_ms > 200 ? 200 : timeout_ms;
         int woken;
 
-        clock_gettime(CLOCK_REALTIME, &ts);
+        clock_gettime(g_main_clock, &ts);
         ts.tv_sec += slice / 1000;
         ts.tv_nsec += (long)(slice % 1000) * 1000000L;
         if (ts.tv_nsec >= 1000000000L) {
@@ -222,7 +213,10 @@ void detect_local_ip(void)
             char ip_buf[sizeof(g_ip_address)] = {0};
             if (getsockname(sock, (struct sockaddr *)&local, &local_len) == 0 &&
                 inet_ntop(AF_INET, &local.sin_addr, ip_buf, sizeof(ip_buf)) != NULL) {
+                pthread_mutex_lock(&g_stats_mutex);
                 memcpy(g_ip_address, ip_buf, sizeof(g_ip_address));
+                g_ip_address[sizeof(g_ip_address) - 1] = '\0';
+                pthread_mutex_unlock(&g_stats_mutex);
             }
         }
         close(sock);
@@ -283,8 +277,12 @@ void *thread_stats_monitor(void *arg)
             if (sysctl(mib, 2, &boot_tv, &tv_len, NULL, 0) != -1) {
                 time_t now_t = time(NULL);
                 long   up_s  = (long)(now_t - boot_tv.tv_sec);
-                long   up_m  = up_s / 60;
-                long   up_h  = up_m / 60;
+                long   up_m;
+                long   up_h;
+                if (up_s < 0)
+                    up_s = 0;
+                up_m = up_s / 60;
+                up_h = up_m / 60;
                 snprintf(uptime_str, sizeof(uptime_str), "%02ld:%02ld",
                          up_h, up_m % 60);
             }
@@ -294,7 +292,8 @@ void *thread_stats_monitor(void *arg)
         pthread_mutex_lock(&g_stats_mutex);
         g_temp_cpu = cpu_temp;
         g_temp_soc = soc_temp;
-        strncpy(g_sys_uptime, uptime_str, 0x3f);
+        strncpy(g_sys_uptime, uptime_str, sizeof(g_sys_uptime) - 1);
+        g_sys_uptime[sizeof(g_sys_uptime) - 1] = '\0';
         pthread_mutex_unlock(&g_stats_mutex);
 
         /* First-tick: detect already-running game */
@@ -303,7 +302,9 @@ void *thread_stats_monitor(void *arg)
             first = 0;
         }
 
-        wait_main_loop_ms(2000);
+        sleep_interruptible_ms(2000);
+        if (!atomic_load(&g_running))
+            break;
 
         /* Time-jump / wake detection */
         time_t t_now = time(NULL);
@@ -321,7 +322,7 @@ void *thread_stats_monitor(void *arg)
             t_start = t_now;
         }
 
-    } while (g_running);
+    } while (atomic_load(&g_running));
 
     return NULL;
 }
@@ -342,18 +343,32 @@ void *thread_stats_monitor(void *arg)
  */
 void *thread_autorun_payloads(void *arg)
 {
-    (void)arg;
-    sceKernelUsleep(3000000);
+    autorun_payload_t items[MAX_AUTOPAYLOADS];
+    int count;
 
-    if (g_autopayload_count <= 0)
+    (void)arg;
+    sleep_interruptible_ms(3000);
+    if (!atomic_load(&g_running))
         return NULL;
 
-    for (int i = 0; i < g_autopayload_count; i++) {
-        autorun_payload_t *p = &g_autopayloads[i];
+    pthread_mutex_lock(&g_config_mutex);
+    count = g_autopayload_count;
+    if (count < 0)
+        count = 0;
+    if (count > MAX_AUTOPAYLOADS)
+        count = MAX_AUTOPAYLOADS;
+    if (count > 0)
+        memcpy(items, g_autopayloads, (size_t)count * sizeof(items[0]));
+    pthread_mutex_unlock(&g_config_mutex);
+
+    for (int i = 0; i < count && atomic_load(&g_running); i++) {
+        autorun_payload_t *p = &items[i];
         if (!p->enabled)
             continue;
         log_debug("AUTORUN: Waiting %dms for %s", p->delayMs, p->filename);
-        sceKernelUsleep((unsigned int)p->delayMs * 1000);
+        sleep_interruptible_ms(p->delayMs);
+        if (!atomic_load(&g_running))
+            break;
         if (send_payload(p->filename))
             log_debug("AUTORUN: %s injected", p->filename);
     }
@@ -371,16 +386,17 @@ static void *thread_image_scan_loop(void *arg)
 {
     (void)arg;
     image_mount_init();
-    while (g_running) {
-        if (!g_paused)
+    while (atomic_load(&g_running)) {
+        if (!atomic_load(&g_paused))
             image_mount_scan();
         {
             int interval;
             pthread_mutex_lock(&g_config_mutex);
             interval = g_img_scan_interval;
             pthread_mutex_unlock(&g_config_mutex);
-            for (int i = 0; i < interval && g_running; i++)
-                sleep(1);
+            if (interval < 1)
+                interval = 1;
+            sleep_interruptible_ms(interval * 1000);
         }
     }
     return NULL;
@@ -457,15 +473,22 @@ int main(void)
     name_this_process();
     write_pid_file();
 
-    /* --- 7. Initialize mutexes --- */
+    /* --- 7. Initialize mutexes and monotonic condvar --- */
     init_mutexes();
+    init_main_cond();
+
+    /* Background threads joined cleanly on shutdown so teardown cannot race
+     * with restart_webserver(), image_mount_scan(), or autorun payloads. */
+    pthread_t tid_img, tid_stats, tid_autorun, tid_klog, tid_sentinel;
+    int img_started      = 0;
+    int stats_started    = 0;
+    int autorun_started  = 0;
+    int klog_started     = 0;
+    int sentinel_started = 0;
 
     /* --- 7b. Spawn image scanner thread --- */
-    {
-        pthread_t tid_img;
-        pthread_create(&tid_img, NULL, thread_image_scan_loop, NULL);
-        pthread_detach(tid_img);
-    }
+    if (pthread_create(&tid_img, NULL, thread_image_scan_loop, NULL) == 0)
+        img_started = 1;
 
     /* --- 8. Auto-detect local IP via UDP connect trick --- */
     detect_local_ip();
@@ -479,29 +502,30 @@ int main(void)
     }
 
     /* --- 11. Spawn stats and autorun threads --- */
-    {
-        pthread_t tid_stats, tid_autorun;
-        pthread_create(&tid_stats,   NULL, thread_stats_monitor,    NULL);
-        pthread_detach(tid_stats);
-        pthread_create(&tid_autorun, NULL, thread_autorun_payloads, NULL);
-        pthread_detach(tid_autorun);
-    }
+    if (pthread_create(&tid_stats, NULL, thread_stats_monitor, NULL) == 0)
+        stats_started = 1;
+    if (pthread_create(&tid_autorun, NULL, thread_autorun_payloads, NULL) == 0)
+        autorun_started = 1;
 
     /* --- 12. Startup notification --- */
-    notify_system("VoidShell %s Loaded\nNefarius fork (original: VoidWhisper)\nhttp://%s:%d",
-                  VOIDSHELL_SEMVER, g_ip_address, WEBSERVER_PORT);
+    {
+        char ip_copy[sizeof(g_ip_address)];
+        pthread_mutex_lock(&g_stats_mutex);
+        memcpy(ip_copy, g_ip_address, sizeof(ip_copy));
+        ip_copy[sizeof(ip_copy) - 1] = '\0';
+        pthread_mutex_unlock(&g_stats_mutex);
+        notify_system("VoidShell %s Loaded\nNefarius fork (original: VoidWhisper)\nhttp://%s:%d",
+                      VOIDSHELL_SEMVER, ip_copy, WEBSERVER_PORT);
+    }
 
     /* --- 14. Initial scan of all paths --- */
     scan_all_paths();
 
     /* --- 15. Spawn klog monitor and sentinel threads --- */
-    {
-        pthread_t tid_klog, tid_sentinel;
-        pthread_create(&tid_klog,     NULL, thread_klog_monitor, NULL);
-        pthread_detach(tid_klog);
-        pthread_create(&tid_sentinel, NULL, thread_sentinel_logic, NULL);
-        pthread_detach(tid_sentinel);
-    }
+    if (pthread_create(&tid_klog, NULL, thread_klog_monitor, NULL) == 0)
+        klog_started = 1;
+    if (pthread_create(&tid_sentinel, NULL, thread_sentinel_logic, NULL) == 0)
+        sentinel_started = 1;
 
     /* --- 16. Create PKG temp upload directory --- */
     mkdir("/user/data/void_tmp", 0777);
@@ -537,20 +561,18 @@ int main(void)
             }
         }
 
-        if (!g_paused) {
+        if (!atomic_load(&g_paused)) {
             /* Handle explicit rescan command */
-            if (g_cmd_rescan) {
+            if (atomic_exchange(&g_cmd_rescan, 0)) {
                 notify_system("Rescan Requested");
-                g_cmd_rescan = 0;
                 refresh_library();
                 for (int ci = 0; ci < PATH_CACHE_SLOTS; ci++)
                     path_cache[ci].valid = 0;
             }
 
             /* Refresh library if dirty flag set by another thread */
-            if (g_library_dirty) {
+            if (atomic_exchange(&g_library_dirty, 0)) {
                 refresh_library();
-                g_library_dirty = 0;
             }
 
             /* Scan all homebrew paths */
@@ -564,6 +586,18 @@ int main(void)
 
         wait_main_loop_until(sleep_ms, wake_gen);
     }
+
+    webserver_request_stop();
+    if (stats_started)
+        pthread_join(tid_stats, NULL);
+    if (klog_started)
+        pthread_join(tid_klog, NULL);
+    if (sentinel_started)
+        pthread_join(tid_sentinel, NULL);
+    if (autorun_started)
+        pthread_join(tid_autorun, NULL);
+    if (img_started)
+        pthread_join(tid_img, NULL);
 
     webserver_shutdown();
     ps5_launch_shutdown();
